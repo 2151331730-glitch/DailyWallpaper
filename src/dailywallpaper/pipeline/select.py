@@ -89,19 +89,27 @@ class SelectMixin:
         if not self.shortlist:
             self.last_pick_reason = "候选队列已用完，稍后会自动补充"
             return None
-        # The pool is prepared before the click, and a rating can land in
-        # between: "rated 1" must win over a stale shortlist entry.
-        banned = {
+        # The pool is prepared before the click, and the database can change in
+        # between: "rated 1" must win over a stale shortlist entry, and so must
+        # "already shown". The list is a snapshot; the database is the truth.
+        # Without the second half, a restart rebuilds the pool while the parked
+        # wallpaper is still only ``shortlisted`` (``_cached_local_candidates``
+        # skips ``applied`` rows), so it comes back at the head of the list --
+        # and the click that spent the parked one hands back the picture that
+        # is already on the desktop.
+        skip = {
             int(row[0])
             for row in self.conn.execute(
-                "select wallpaper_id from ratings where rating <= ?",
+                "select wallpaper_id from ratings where rating <= ?"
+                " union select wallpaper_id from decisions"
+                " where status = 'applied'",
                 (BANNED_MAX_RATING,),
             ).fetchall()
         }
         attempts = 0
         while self.shortlist:
             decision = self.shortlist.pop(0)
-            if decision.wallpaper_id in banned:
+            if decision.wallpaper_id in skip:
                 continue
             if not decision.ready:
                 # Defensive: prepare() filters these out; never apply a preview.
