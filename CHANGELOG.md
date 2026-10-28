@@ -4,6 +4,23 @@
 
 ### 修复
 
+- **屏幕熄灭再亮，桌面不再先闪回上一张动态壁纸**（用户报告「待机一段时间屏幕关闭了，再打开
+  又切回上一张动态壁纸，隔几秒钟才回到现在的壁纸」）：`closeWallpaper` 停的是画面，不是引擎
+  的记忆——WE 进程（`wallpaper32.exe`）一直活着，手里仍然加载着上一张动态壁纸，
+  `config.json` 的 `selectedwallpapers` 也还写着 `steam_workshop\...\scene.pkg`。
+  显示器重新点亮时 WE 会自己把它画回来，盖住我们的静态图，直到守护线程下一轮（≤10 秒）
+  发现并再次关掉它。实测：`wallpaper32` 从 12:33 起就没重启过，两次关闭都只是它自己把
+  `config.json` 的时间改到 20:59。
+  改法不新增机制，只改「关 WE 之前先交图」：新增 `_we_show_still()`，先把刚上桌面的
+  `*.apply.jpg` 用 `-control openWallpaper` 交给 WE，再 `closeWallpaper`。这样 WE 记住的
+  和它醒来会重画的就是**这张静态图**，并且顺手改写进 `selectedwallpapers`（重启后也还是对
+  的）。三处调用点（`apply()` 静态收尾、`keep_visible()`、登录时的 `ensure_visible()`）
+  都换成它；引擎没在跑时不发命令，所以不会把 WE 拉起来。
+  连带守住三件会被"WE 的当前选择变成我们自己的 jpg"搞坏的事：`current_wallpaper_id()`
+  改用文件名认领（否则工坊文件夹匹配会把评分记到同一目录里最新那张上）、
+  `forget_banned_selection()` 直接返回（没有真正在播的动态壁纸）、`change_log` 的
+  `we_before` 记空（否则「撤销上一张」会把我们的 jpg 当成 WE 工程重新打开）。
+
 - **补的张数终于赶上换的次数**（用户报告「壁纸更新速度太慢，多点几次又看到老壁纸了」）：
   磁盘重建的候选窗口是 `order by id desc limit 60`，也就是**最新的 60 行**——而最新的行
   恰好是刚换上去的、刚导入还没评分的。三个漏洞叠在一起：①已应用的壁纸仍留在窗口里；

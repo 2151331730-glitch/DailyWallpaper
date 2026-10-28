@@ -95,6 +95,15 @@ def screening_copy(path) -> bool:
     return "cache" in parts and "normalized" in parts
 
 
+def _still_copy(path) -> bool:
+    """True when ``path`` is the ``.apply.jpg`` this app puts on the desktop.
+
+    Wallpaper Engine can be left holding one of these (see ``_we_show_still``),
+    and that is our own picture, not a live wallpaper the user picked in WE.
+    """
+    return Path(str(path)).name.endswith(".apply.jpg")
+
+
 class ApplyService:
     """Switches the desktop to one wallpaper, releasing WE first if needed.
 
@@ -222,6 +231,30 @@ class ApplyService:
             logger.warning(f"WE path preparation failed: {exc}")
             return None
 
+    def _we_show_still(self, picture: Path) -> bool:
+        """Hand our still picture to WE before taking it off the desktop.
+
+        ``closeWallpaper`` stops the picture, not the engine's memory: WE keeps
+        the live wallpaper loaded and starts drawing it again on its own. A
+        monitor wake does exactly that, which is the old dynamic wallpaper
+        showing for a few seconds after the screen comes back -- until the
+        guard closes WE again ten seconds later. Loading the picture we just
+        put up makes whatever WE resumes *this* image; WE records it in
+        ``selectedwallpapers`` as it opens, so a restart paints the right one
+        too. Best effort: an engine that refuses the image is simply closed,
+        which is what the app did before.
+        """
+        if self.we is None:
+            return False
+        target = Path(picture)
+        applied = target.with_suffix(".apply.jpg")
+        if applied.is_file():
+            target = applied
+        prepared = self._we_prepared(target)
+        if prepared is not None:
+            self._we_open(prepared)
+        return self._we_close()
+
     def _we_mute(self) -> bool:
         try:
             return bool(self.we and self.we.mute())
@@ -280,6 +313,13 @@ class ApplyService:
             untouched = self._we_untouched_by_the_latest_apply(current)
             if untouched is not None:
                 return untouched
+            if _still_copy(current):
+                # WE is holding the picture we applied (``_we_show_still``),
+                # and the file name says which one; asking WE's project folders
+                # would match every row that lives in ``wallpapers``.
+                still = self._match_static(current)
+                if still is not None:
+                    return still
             return self._match_we(current)
         try:
             static = getattr(self.applier, "current_wallpaper", lambda: "")()
@@ -520,7 +560,9 @@ class ApplyService:
             # Now that the desktop picture is the new one, take WE off it. A
             # failed close is not a failed change: the guard retries within
             # ten seconds and the picture is already in place underneath.
-            if not self._we_close():
+            # Hand it the new picture on the way out, or a monitor wake
+            # repaints the live wallpaper it still holds.
+            if not self._we_show_still(image_path):
                 logger.warning(
                     f"apply {wallpaper_id}: Wallpaper Engine stayed over the"
                     " new picture; the guard will retry"
@@ -559,7 +601,13 @@ class ApplyService:
                 self._change_date(),
                 wallpaper_id,
                 getattr(state, "wallpaper", "") or getattr(state, "file", ""),
-                json.dumps({"file": we_before}, ensure_ascii=False),
+                # Our own still picture is not a WE selection the user made:
+                # recording it would make "undo" reopen it inside WE instead
+                # of putting the desktop back the way it was.
+                json.dumps(
+                    {"file": "" if _still_copy(we_before) else we_before},
+                    ensure_ascii=False,
+                ),
                 "manual" if trigger == "manual" else method,
                 now_iso(),
                 getattr(state, "style", "") or "",
@@ -813,7 +861,9 @@ class ApplyService:
         it -- and it also covers a project whose files were deleted.
         """
         current = self._we_current()
-        if not current:
+        if not current or _still_copy(current):
+            # Our own still picture is what a static apply leaves WE holding;
+            # there is no live wallpaper here to move the selection off.
             return False
         wallpaper_id = self._match_we(current)
         if wallpaper_id is None or not self._is_banned(wallpaper_id):
@@ -976,7 +1026,7 @@ class ApplyService:
         if ours and not we_active:
             return False
         if we_active:
-            if not self._we_close():
+            if not self._we_show_still(target):
                 logger.warning("keep_visible: WE did not close")
             else:
                 logger.info("keep_visible: closed Wallpaper Engine over our image")
@@ -1042,7 +1092,7 @@ class ApplyService:
             return False
         try:
             if self.we is not None and self.we_rendering():
-                if not self._we_close():
+                if not self._we_show_still(path):
                     # WE is not running yet (the control channel is dead);
                     # at login that is normal, so put the wallpaper back anyway.
                     logger.warning("startup: WE did not close; applying anyway")

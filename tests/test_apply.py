@@ -163,6 +163,46 @@ def test_a_failed_we_close_does_not_undo_the_new_picture(tmp_path):
     assert conn.execute("select count(*) from change_log").fetchone()[0] == 1
 
 
+def test_the_engine_is_handed_our_picture_before_it_is_taken_off(tmp_path):
+    """A wake repaints whatever WE still holds, so it must not be the live one.
+
+    ``closeWallpaper`` stops the picture but keeps the live wallpaper loaded;
+    the monitor coming back made WE draw that one over our still image for a
+    few seconds, until the guard closed it again.
+    """
+    we = _FakeWe()
+    conn, wid, service = _service(tmp_path, we=we)
+    image = tmp_path / "new.jpg"
+    image.with_suffix(".apply.jpg").write_bytes(b"x")
+
+    assert service.apply(wid, image) is True
+
+    assert we.opened[-1].endswith("new.apply.jpg")
+    assert we.closed == 1
+
+
+def test_the_guard_hands_the_still_picture_over_when_we_takes_the_desktop(tmp_path):
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    image = _big_image(tmp_path / "wall.jpg")
+    _logged_wallpaper(conn, image)
+    still = image.with_suffix(".apply.jpg")
+    still.write_bytes(b"x")
+    conn.execute(
+        "insert or replace into state(key,value) values('last_applied_path',?)",
+        (str(image),),
+    )
+    conn.commit()
+    we = _FakeWe(current="D:/we/scene.pkg")
+    applier = _FakeApplier(wallpaper=str(still))
+    service = ApplyService(conn, applier, we=we)
+
+    assert service.keep_visible() is True
+
+    assert we.opened[-1].endswith("wall.apply.jpg")
+    assert we.closed == 1
+
+
 def test_a_we_that_is_up_but_not_drawing_is_still_closed(tmp_path):
     # Its desktop window can go unrecognised while it still owns the screen;
     # asking "is it rendering" then skips the close, and the still picture
@@ -216,7 +256,7 @@ def test_undo_reopens_the_previous_we_project(tmp_path):
     service.apply(wid, tmp_path / "new.jpg")
 
     assert service.undo_last() is True
-    assert we.opened == ["D:/we/scene.pkg"]
+    assert we.opened[-1] == "D:/we/scene.pkg"
 
 
 def test_undo_refuses_a_missing_previous_wallpaper(tmp_path):
@@ -1301,6 +1341,56 @@ def test_forget_banned_selection_moves_we_off_the_rated_one(tmp_path):
     # The rewrite must target the monitor this app drives, not whichever
     # entry WE happens to list first.
     assert we.replaced_monitors == [service.monitor]
+
+
+def test_we_holding_our_still_picture_names_the_row_by_its_file(tmp_path):
+    """Every downloaded picture lives in one folder; the file name decides.
+
+    Matching WE's current file by project folder answers "which of these two
+    hundred rows is it" with the newest decision, and a rating would land on
+    the wrong wallpaper once WE holds our own still copy.
+    """
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    older = _big_image(tmp_path / "a.jpg")
+    wid = _logged_wallpaper(conn, older)
+    # A newer row in the same folder: asking the folder would answer with this.
+    conn.execute(
+        "insert into wallpapers(source,source_id,local_path,media_type,created_at)"
+        " values('t','2',?,'image','x')",
+        (str(_big_image(tmp_path / "b.jpg")),),
+    )
+    conn.commit()
+    still = older.with_suffix(".apply.jpg")
+    still.write_bytes(b"x")
+    we = _FakeWe(current=str(still))
+    service = ApplyService(conn, _FakeApplier(wallpaper=str(still)), we=we)
+
+    assert service.current_wallpaper_id() == wid
+
+
+def test_forget_banned_selection_ignores_our_own_still_picture(tmp_path):
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    image = _big_image(tmp_path / "wall.jpg")
+    wid = _logged_wallpaper(conn, image)
+    still = image.with_suffix(".apply.jpg")
+    still.write_bytes(b"x")
+    conn.execute(
+        "insert or replace into state(key,value) values('last_applied_path',?)",
+        (str(image),),
+    )
+    conn.execute(
+        "insert into ratings(wallpaper_id,rating,created_at) values(?,1,'x')", (wid,)
+    )
+    conn.commit()
+    we = _FakeWe(current=str(still))
+    service = ApplyService(conn, _FakeApplier(wallpaper=str(still)), we=we,
+                           sleep=lambda s: None)
+
+    assert service.forget_banned_selection() is False
+    assert we.closed == 0
+    assert we.replaced == []
 
 
 def test_forget_banned_selection_leaves_a_well_rated_item_alone(tmp_path):
