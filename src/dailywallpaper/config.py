@@ -66,7 +66,6 @@ class VisionSection:
     # different vision model to spend a second call on the finalists.
     review_model: str = "deepseek-flash"
     review_top_n: int = 5
-    prompt_version: str = "v1"
     max_output_tokens: int = 500
     # Let the model reason before it answers. Better-argued scores, but the
     # reasons are billed as output tokens and the call takes ~4x as long, so

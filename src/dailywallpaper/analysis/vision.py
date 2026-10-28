@@ -46,7 +46,31 @@ PROVIDER_KEY_HINTS = {
     "deepseek": "platform.deepseek.com → API keys",
 }
 
-RETRY_INSTRUCTION = "Return valid JSON only; style_tags must have at least one item."
+# The one paid retry used to say only "return valid JSON", which is useless
+# when the answer was valid JSON that broke a rule -- the second call then made
+# the same mistake and the candidate was dropped after two paid calls. Name the
+# keys and types here, and put the validator's own complaint in front of them.
+ANSWER_SCHEMA = (
+    "Return one JSON object with exactly these keys: "
+    "quality, creativity, novelty, formulaic (integers 0-100); "
+    "nsfw, watermark (booleans); "
+    'text_overlay ("none", "minor" or "major"); '
+    "style_tags (1-8 lowercase strings); "
+    "mood_tags (0-6 lowercase strings); "
+    'palette (0-5 "#RRGGBB" strings); '
+    "subject (string, <=40 chars); reason (string, <=160 chars)."
+)
+
+
+def retry_instruction(error: Exception) -> str:
+    """The instruction for the one retry after a rejected answer.
+
+    ``str(error)`` comes from ``validate_scores`` and names the offending field
+    and its rule; it never contains image text or the model's prose, so echoing
+    it back to the model leaks nothing. Truncated so a malformed provider error
+    cannot balloon the system prompt.
+    """
+    return f"Your previous answer was rejected: {str(error)[:200]}. {ANSWER_SCHEMA}"
 
 
 def provider_label(provider: str = "") -> str:
@@ -500,7 +524,7 @@ class VisionClient:
                 self._settle_failure(usage_id, model, first)
                 usage_id = self._prewrite(model)
                 result = self.provider.analyze(
-                    image_path, model, extra_instruction=RETRY_INSTRUCTION
+                    image_path, model, extra_instruction=retry_instruction(first)
                 )
         except Exception as exc:
             self._settle_failure(usage_id, model, exc)

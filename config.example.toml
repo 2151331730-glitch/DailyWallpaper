@@ -41,7 +41,9 @@ screen_model = "deepseek-flash"
 # call. Point this at another vision model to turn review back on.
 review_model = "deepseek-flash"
 review_top_n = 5
-prompt_version = "v1"
+# The rubric version is PROMPT_VERSION in analysis/prompts.py. It is part of the
+# analysis cache key, so it is not a setting: a config value could only ever
+# disagree with the code actually in use.
 # Thinking models reason before answering: better-argued scores, ~4x the
 # latency, and the reasoning is billed as output tokens -- raise this to
 # ~3000 before turning thinking on, or the JSON gets cut off mid-string.

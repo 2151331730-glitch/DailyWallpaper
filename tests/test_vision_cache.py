@@ -6,6 +6,7 @@ from dailywallpaper.analysis.vision import (
     VisionClient,
     VisionError,
     VisionScores,
+    retry_instruction,
 )
 from dailywallpaper.config import VisionPricing
 from dailywallpaper.cost.ledger import actual_cost, estimate_cost
@@ -154,6 +155,51 @@ def test_retries_once_with_stricter_instruction(tmp_path):
     assert len(provider.calls) == 2
     assert provider.calls[0] == ""
     assert "style_tags" in provider.calls[1]
+
+
+class _RejectingProvider:
+    """Rejects the first call with the validator's own complaint."""
+
+    def __init__(self, result, error):
+        self.result = result
+        self.error = error
+        self.calls = []
+
+    def analyze(self, image_path, model, extra_instruction=""):
+        self.calls.append(extra_instruction)
+        if not extra_instruction:
+            raise VisionError(self.error)
+        return self.result
+
+
+def test_retry_tells_the_model_what_was_actually_wrong(tmp_path):
+    """A valid-JSON answer that broke a rule must not be retried blind.
+
+    The retry used to add only "return valid JSON", so a wrong palette or a
+    float score was re-sent with nothing that addressed it: two paid calls
+    later the candidate was dropped. The rejection reason and the exact key
+    list now go back with the image.
+    """
+    conn = connect(tmp_path / "app.db"); migrate(conn)
+    wid = _wallpaper(conn)
+    provider = _RejectingProvider(_result(), "missing keys: ['palette']")
+    client = VisionClient(provider, conn, _pricing())
+
+    client.analyze_or_cache(wid, "h3", tmp_path / "x.jpg", "m")
+
+    assert len(provider.calls) == 2
+    assert "missing keys: ['palette']" in provider.calls[1]
+    for key in ("quality", "formulaic", "text_overlay", "style_tags", "palette", "reason"):
+        assert key in provider.calls[1]
+
+
+def test_retry_instruction_truncates_a_runaway_error():
+    text = retry_instruction(VisionError("x" * 5000))
+
+    # 200 characters of complaint, then the key list -- a provider error that
+    # quotes a whole page of output must not ride along on every retry.
+    assert text.startswith("Your previous answer was rejected: " + "x" * 200 + ". ")
+    assert text.endswith('reason (string, <=160 chars).')
 
 
 def test_two_failures_raise_and_insert_nothing(tmp_path):
