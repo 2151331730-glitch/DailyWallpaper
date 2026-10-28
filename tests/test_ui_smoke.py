@@ -390,6 +390,61 @@ def test_worker_refill_after_a_click_never_touches_the_network():
     assert calls == ["prepare_local"]
 
 
+def _warming_worker(shortlist):
+    from datetime import datetime
+
+    from dailywallpaper.ui.worker import Worker
+
+    calls = []
+
+    class _Pipeline:
+        def __init__(self):
+            self.shortlist = list(shortlist)
+
+        def prepare(self, now, force=False, dry_run=False):
+            calls.append("prepare")
+
+        def prepare_local(self, now):
+            calls.append("prepare_local")
+            return True
+
+        def prepare_next(self, now):
+            calls.append("prepare_next")
+            return True
+
+    class _Clock:
+        def now(self):
+            return datetime(2026, 10, 19, 12, 0)
+
+    class _M:
+        def __init__(self):
+            self.pipeline = _Pipeline()
+            self.clock = _Clock()
+
+    worker = Worker(lambda: _M(), interval=60)
+    worker._machine = _M()
+    return worker, calls
+
+
+def test_a_queued_click_is_not_made_to_wait_behind_the_warm_up():
+    worker, calls = _warming_worker([])
+    worker._manual.set()
+
+    worker._warm_shortlist()
+
+    assert calls == []
+
+
+def test_a_queue_that_still_holds_candidates_is_not_rebuilt_from_scratch():
+    # prepare_local re-ranks the whole pool; calling it after every click put
+    # ~3 s of work on the thread that answers the next click.
+    worker, calls = _warming_worker(["candidate"])
+
+    worker._warm_shortlist()
+
+    assert calls == ["prepare_next"]
+
+
 def test_worker_reports_busy_while_a_tick_runs():
     import threading
 

@@ -21,9 +21,9 @@ TICK_SECONDS = 60
 KEEP_ALIVE_SECONDS = 10
 # A tick longer than this is worth a log line even when nobody clicked.
 SLOW_TICK_SECONDS = 5.0
-# Below this many candidates left, the pool is topped up from the disk. The
-# pass costs ~2 s and no paid call, so the threshold can be generous: a bigger
-# queue is what makes the next click instant.
+# Below this many candidates left, the queue is topped up: the pool is
+# rebuilt only once it drains, and ``prepare_next`` parks (and downloads) the
+# head so the following click is a file copy rather than a download.
 REFILL_BELOW = 8
 
 
@@ -238,12 +238,20 @@ class Worker:
         clock = getattr(self._machine, "clock", None)
         if pipeline is None or clock is None:
             return
+        if not network and self._manual.is_set():
+            # A click is already waiting for this thread. Warming here would
+            # only make it queue behind work the click does again itself.
+            logger.info("shortlist warm-up skipped: a click is waiting")
+            return
         _set_thread_priority(True)
         started = time.monotonic()
         try:
             if network:
                 pipeline.prepare(clock.now())
-            if len(getattr(pipeline, "shortlist", None) or []) < REFILL_BELOW:
+            if not getattr(pipeline, "shortlist", None):
+                # Only a drained queue needs the disk rebuild: prepare_local
+                # re-ranks the whole pool from scratch, so calling it while
+                # candidates are still queued just holds up the next click.
                 pipeline.prepare_local(clock.now())
             prepare_next = getattr(pipeline, "prepare_next", None)
             # A click that lands while this runs is queued behind it; the

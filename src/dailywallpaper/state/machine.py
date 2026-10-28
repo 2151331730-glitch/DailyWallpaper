@@ -160,11 +160,13 @@ class DailyStateMachine:
                 return None
         return payload
 
-    def _apply_prepared(self, payload: dict, now: datetime) -> TickResult | None:
+    def _apply_prepared(
+        self, payload: dict, now: datetime, trigger: str = "auto"
+    ) -> TickResult | None:
         wallpaper_id = int(payload["wallpaper_id"])
         path = Path(payload.get("apply_path") or payload.get("image_path"))
         try:
-            ok = self.apply_service.apply(wallpaper_id, path, "auto")
+            ok = self.apply_service.apply(wallpaper_id, path, trigger)
         except Exception as exc:  # a broken apply must fall back, not crash
             logger.warning(f"prepared wallpaper apply failed: {exc}")
             ok = False
@@ -217,14 +219,28 @@ class DailyStateMachine:
                 return TickResult("already_changed")
             daily = parse_time(self.config.app.daily_time, "08:30")
             latest = parse_time(self.config.app.latest_change_time, "22:00")
-            # A dry run must never consume the parked file: it reports what it
-            # would pick, and the real apply stays for the next real tick.
-            if not dry_run and (startup or daily <= now.time() <= latest):
-                prepared = self._prepared_decision(now)
-                if prepared is not None:
-                    result = self._apply_prepared(prepared, now)
-                    if result is not None:
-                        return result
+            # Outside the window only a startup tick may consume the parked
+            # file: a 00:05 tick on an idle machine must not redecorate the
+            # desktop while nobody is watching.
+            may_use_parked = startup or daily <= now.time() <= latest
+        else:
+            # A click is not on the daily schedule at all, so it never reads
+            # those settings -- and the next wallpaper is already picked and
+            # downloaded: applying it costs one file copy, where ignoring it
+            # meant a fresh 2-7 s download per click while the parked file sat
+            # on disk until the next boot.
+            may_use_parked = True
+        # A dry run must never consume the parked file: it reports what it
+        # would pick, and the real apply stays for the next real tick.
+        if not dry_run and may_use_parked:
+            prepared = self._prepared_decision(now)
+            if prepared is not None:
+                result = self._apply_prepared(
+                    prepared, now, "manual" if manual else "auto"
+                )
+                if result is not None:
+                    return result
+        if not manual:
             if now.time() < daily:
                 # Forward dry_run: a dry run before the window must not mark
                 # the day as prepared, or the real tick would find it done.

@@ -6,8 +6,10 @@ import json
 import logging
 from pathlib import Path
 
+from dailywallpaper.analysis.prompts import PROMPT_VERSION
 from dailywallpaper.app_support import interleave
 from dailywallpaper.constants import MAX_SEARCH_INTENTS
+from dailywallpaper.pipeline.materialize import GATE_PREFIX, rejection_cutoff
 from dailywallpaper.sources.base import Candidate
 from dailywallpaper.sources.repository import source_is_down
 
@@ -148,22 +150,47 @@ class FetchMixin:
         that cannot pay for a fresh analysis should ask for it.
         """
         placeholders = ",".join("?" for _ in media_types)
-        # Only rows that already carry an analysis: one without it would be a
+        params: list = [*sorted(media_types)]
+        # Only rows that already carry a verdict: one without it would be a
         # paid call, which is exactly what a click must never wait for.
-        model_filter = "" if any_model else (
-            " and exists (select 1 from wallpaper_analyses wa join analyses a"
-            "   on a.id = wa.analysis_id"
-            "   where wa.wallpaper_id = w.id and a.model = ?)"
-        )
-        params = [*sorted(media_types)]
-        if not any_model:
+        if any_model:
+            # "Scored by any model" still means "scored on the current
+            # rubric". Dropping the filter entirely looked equivalent and was
+            # not: unscored rows passed, and with ``order by id desc`` the
+            # newest rows are precisely the freshly imported ones with no
+            # analysis yet, so the whole queue was entries the click path then
+            # skipped.
+            analysis_filter = (
+                " and exists (select 1 from wallpaper_analyses wa join analyses a"
+                "   on a.id = wa.analysis_id"
+                "   where wa.wallpaper_id = w.id and a.prompt_version = ?)"
+            )
+            params.append(PROMPT_VERSION)
+        else:
+            analysis_filter = (
+                " and exists (select 1 from wallpaper_analyses wa join analyses a"
+                "   on a.id = wa.analysis_id"
+                "   where wa.wallpaper_id = w.id and a.model = ?)"
+            )
             params.append(self.cfg.vision.screen_model)
+        # Never offer what the queue already spent, and never re-offer what a
+        # gate already turned down. Both keep the window moving: one applied
+        # picture frees one slot for one picture never seen, so the pool is
+        # replenished at the rate it is spent. Without it the newest 60 stayed
+        # the newest 60 and the rebuild handed back the same rejected rows
+        # until ``repeat_pick`` answered from the archive.
+        params.extend([rejection_cutoff(), f"{GATE_PREFIX}%", f"{GATE_PREFIX}{PROMPT_VERSION}:%"])
         params.append(int(limit))
         rows = self.conn.execute(
             f"select id, source, source_id, title, page_url, file_url, media_type,"
             f" width, height, file_size, tags_json, raw_json, local_path"
             f" from wallpapers w where local_path<>'' and media_type in ({placeholders})"
-            f"{model_filter}"
+            f"{analysis_filter}"
+            f" and not exists (select 1 from decisions d"
+            f"   where d.wallpaper_id = w.id and d.status = 'applied')"
+            f" and not exists (select 1 from rejections r"
+            f"   where r.wallpaper_id = w.id and r.created_at > ?"
+            f"   and (r.reason not like ? or r.reason like ?))"
             f" order by id desc limit ?",
             (*params,),
         ).fetchall()

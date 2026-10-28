@@ -404,6 +404,52 @@ def test_prepared_wallpaper_waits_outside_the_daily_window(tmp_path):
     ).fetchone() is not None
 
 
+def test_a_click_applies_the_parked_wallpaper_instead_of_downloading(tmp_path):
+    """换一张 used to ignore the file the warm-up had already downloaded and
+    spend 2-7 s fetching a different one."""
+    conn, machine, clock, pipeline, svc = _setup(tmp_path, datetime(2026, 10, 18, 14, 0))
+    wid = conn.execute("select id from wallpapers").fetchone()[0]
+    _park_prepared(conn, tmp_path, wid)
+
+    result = machine.tick(manual=True)
+
+    assert result.action == "applied"
+    assert svc.calls == [(wid, "manual")]
+    assert conn.execute(
+        "select 1 from state where key=?", (PREPARED_KEY,)
+    ).fetchone() is None
+
+
+def test_a_click_outside_the_daily_window_still_uses_the_parked_wallpaper(tmp_path):
+    # 06:00 is before daily_time; a click is not the schedule, it is the user.
+    conn, machine, clock, pipeline, svc = _setup(tmp_path, datetime(2026, 10, 18, 6, 0))
+    wid = conn.execute("select id from wallpapers").fetchone()[0]
+    _park_prepared(conn, tmp_path, wid)
+
+    result = machine.tick(manual=True)
+
+    assert result.action == "applied"
+    assert svc.calls == [(wid, "manual")]
+
+
+def test_a_click_falls_back_to_the_pool_when_the_parked_file_is_gone(tmp_path):
+    conn, machine, clock, pipeline, svc = _setup(tmp_path, datetime(2026, 10, 18, 14, 0))
+    wid = conn.execute("select id from wallpapers").fetchone()[0]
+    conn.execute(
+        "insert or replace into state(key,value) values(?,?)",
+        (
+            PREPARED_KEY,
+            json.dumps({"wallpaper_id": wid, "apply_path": str(tmp_path / "gone.jpg")}),
+        ),
+    )
+    conn.commit()
+
+    result = machine.tick(manual=True)
+
+    assert result.action == "applied"
+    assert [call[0] for call in svc.calls] == [wid]
+
+
 def test_startup_does_not_apply_twice_in_one_day(tmp_path):
     conn, machine, clock, pipeline, svc = _setup(tmp_path, datetime(2026, 10, 18, 7, 0))
     wid = conn.execute("select id from wallpapers").fetchone()[0]

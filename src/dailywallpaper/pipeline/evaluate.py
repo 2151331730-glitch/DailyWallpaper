@@ -244,6 +244,13 @@ class EvaluateMixin:
                 )
                 check = prefilter(canonical, candidate, self.cfg.sources, recent_hashes)
                 if not check.ok:
+                    # Remembered, or this row sits at the head of the local
+                    # pool for ever: every rebuild decodes it again and the
+                    # window never moves far enough to reach the stock behind
+                    # it. ``graded`` keeps the verdict tied to this rubric.
+                    self._record_rejection(
+                        wallpaper_id, check.reasons, graded=True
+                    )
                     continue
                 set_phash(self.conn, wallpaper_id, check.dhash)
                 set_local_path(self.conn, wallpaper_id, canonical)
@@ -269,10 +276,19 @@ class EvaluateMixin:
                         # the cache already knows, or skip the candidate. The
                         # rubric version still has to match -- an older
                         # prompt knew nothing about sugar water or clichés.
-                        if stale is None:
+                        if stale is None or stale.prompt_version != PROMPT_VERSION:
+                            # The screen model's newest row may predate the
+                            # rubric while another model has already answered
+                            # the current one. Asking only when ``stale`` was
+                            # missing skipped exactly those pictures, although
+                            # the answer was sitting in the database for free.
                             latest_any = getattr(self.vision, "latest_any_for", None)
                             if latest_any is not None:
-                                stale = latest_any(wallpaper_id)
+                                other = latest_any(wallpaper_id)
+                                if other is not None and (
+                                    other.prompt_version == PROMPT_VERSION
+                                ):
+                                    stale = other
                         if stale is None or stale.prompt_version != PROMPT_VERSION:
                             continue
                         record = stale
@@ -301,7 +317,16 @@ class EvaluateMixin:
                                 " after the provider failed"
                             )
                             record = stale
-                if hard_gate(record.scores):
+                gate_reasons = hard_gate(record.scores)
+                if gate_reasons:
+                    # Only a verdict from the current rubric is worth keeping:
+                    # the provider-failure branch above may have fallen back
+                    # to an older one, and penalising the picture for thirty
+                    # days on a question nobody asks any more would be wrong.
+                    if record.prompt_version == PROMPT_VERSION:
+                        self._record_rejection(
+                            wallpaper_id, gate_reasons, graded=True
+                        )
                     continue
                 fit = self._desktop_fit(canonical)
                 # The gate above judges what the model actually saw; the

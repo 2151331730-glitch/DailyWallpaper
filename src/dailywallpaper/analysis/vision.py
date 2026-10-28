@@ -439,15 +439,19 @@ class VisionClient:
         "what did we already decide about this image" has to fall back to an
         older model's opinion or it goes blind exactly at the moment the user
         is waiting (see ``SelectMixin.repeat_pick``).
+
+        The current rubric wins over recency: after a prompt bump the newest
+        row for an image is usually the old rubric's, and returning that one
+        hid the current verdict -- which is the only one callers may use.
         """
         row = self.conn.execute(
             """
             select a.* from wallpaper_analyses wa
             join analyses a on a.id = wa.analysis_id
             where wa.wallpaper_id = ?
-            order by a.id desc limit 1
+            order by (a.prompt_version = ?) desc, a.id desc limit 1
             """,
-            (wallpaper_id,),
+            (wallpaper_id, PROMPT_VERSION),
         ).fetchone()
         if row is None:
             return None

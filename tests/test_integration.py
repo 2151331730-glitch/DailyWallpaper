@@ -668,6 +668,207 @@ def test_a_cached_row_without_any_full_resolution_source_is_skipped(tmp_path):
     assert pipeline._cached_local_candidates({"image"}, 60) == []
 
 
+def _local_row(cfg, conn, index, version=PROMPT_VERSION, model=MODEL, scores=None):
+    """One wallpaper on disk with a stored verdict (or none, when version=None)."""
+    import json
+
+    data = Path(cfg.app.data_dir)
+    screening = data / "cache" / "normalized" / f"p{index}.jpg"
+    screening.parent.mkdir(parents=True, exist_ok=True)
+    _checkerboard(8).save(screening, "JPEG")
+    conn.execute(
+        "insert into wallpapers(source,source_id,title,media_type,width,height,"
+        "local_path,created_at) values('wallhaven',?,'t','image',3840,2160,?,'x')",
+        (f"p{index}", str(screening)),
+    )
+    wid = conn.execute("select max(id) from wallpapers").fetchone()[0]
+    full = data / "wallpapers" / f"{wid}.jpg"
+    full.parent.mkdir(parents=True, exist_ok=True)
+    _checkerboard(8).save(full, "JPEG", quality=95)
+    if version is None:
+        return wid
+    payload = scores or _scores(90, 10)
+    conn.execute(
+        "insert into analyses(model,prompt_version,image_hash,scores_json,quality,"
+        "creativity,novelty,formulaic,nsfw,style_tags_json,mood_tags_json,"
+        "palette_json,tokens_in,tokens_out,cost_cny,created_at)"
+        " values(?,?,?,?,90,70,60,10,0,'[]','[]','[]',1,1,0,'x')",
+        (model, version, f"h{index}", json.dumps(payload.__dict__)),
+    )
+    conn.execute(
+        "insert into wallpaper_analyses(wallpaper_id,analysis_id,created_at)"
+        " select ?, max(id), 'x' from analyses",
+        (wid,),
+    )
+    return wid
+
+
+def _local_pipeline(cfg, conn):
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    vision = VisionClient(Provider([_scores(90, 10)]), conn, cfg.vision.pricing)
+    budget = BudgetGuard(conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, clock)
+    return RealPipeline(cfg, conn, SynthSession(), [Source([])], vision, budget)
+
+
+def test_the_last_resort_pool_only_offers_verdicts_from_this_rubric(tmp_path):
+    """``any_model`` means "another model, today's rubric", not "no analysis".
+
+    The newest rows in the archive are the ones just imported, which carry no
+    analysis yet. Dropping the filter handed the click path a window full of
+    them; it skipped every one and the rebuild returned nothing.
+    """
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    another_model = _local_row(cfg, conn, 0, model="another-model")
+    _local_row(cfg, conn, 1, version="v1", model="another-model")
+    _local_row(cfg, conn, 2, version=None)
+    scored_by_screen_model = _local_row(cfg, conn, 3, version="v1")
+    conn.commit()
+    pipeline = _local_pipeline(cfg, conn)
+
+    any_model = pipeline._cached_local_candidates({"image"}, 60, any_model=True)
+    current = pipeline._cached_local_candidates({"image"}, 60)
+
+    assert [c.known_id for c in any_model] == [another_model]
+    # The screen model's own row is still offered whatever rubric wrote it:
+    # prepare re-scores it, and an unreachable provider may fall back to it.
+    assert [c.known_id for c in current] == [scored_by_screen_model]
+
+
+def test_a_click_takes_another_model_s_verdict_rather_than_the_archive(tmp_path):
+    """A rebuild may not pay for an analysis, so a verdict another model
+    already wrote on this rubric is the only free answer left."""
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    wid = _local_row(cfg, conn, 0, model="another-model")
+    conn.commit()
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    provider = Provider([])  # any call at all would raise
+    vision = VisionClient(provider, conn, cfg.vision.pricing)
+    budget = BudgetGuard(conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, clock)
+    pipeline = RealPipeline(cfg, conn, SynthSession(), [Source([])], vision, budget)
+
+    assert pipeline.prepare_local(clock.now()) is True
+
+    assert [decision.wallpaper_id for decision in pipeline.shortlist] == [wid]
+    assert provider.calls == 0
+
+
+def test_the_local_pool_frees_a_slot_for_every_picture_it_spends(tmp_path):
+    """补 ≈ 换: an applied picture and a gate-rejected one both leave the window.
+
+    The window used to be the newest N rows whatever they were, so it never
+    moved: every rebuild handed back the same spent and dead rows, and after a
+    few clicks ``repeat_pick`` answered from the archive.
+    """
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    ids = [_local_row(cfg, conn, index) for index in range(6)]
+    conn.execute(
+        "insert into decisions(decision_date,wallpaper_id,explore_score,"
+        "personalize_score,final_score,status,created_at)"
+        " values('2026-10-18',?,0,0,90,'applied','2026-10-18T09:00:00')",
+        (ids[0],),
+    )
+    for wid, reason, when in (
+        (ids[1], f"gate@{PROMPT_VERSION}: formulaic", "2026-10-18T09:00:00"),
+        (ids[2], "gate@v0: formulaic", "2026-10-18T09:00:00"),  # older rubric
+        (ids[3], "inspect: too small", "2026-10-18T09:00:00"),
+        (ids[4], f"gate@{PROMPT_VERSION}: nsfw", "2020-01-01T00:00:00"),
+    ):
+        conn.execute(
+            "insert into rejections(wallpaper_id,reason,created_at) values(?,?,?)",
+            (wid, reason, when),
+        )
+    conn.commit()
+    pipeline = _local_pipeline(cfg, conn)
+
+    pool = pipeline._cached_local_candidates({"image"}, 60)
+
+    # Spent (applied), dead under this rubric, and a file-level verdict stay
+    # out; a verdict from an older rubric and one that has aged out come back.
+    assert [c.known_id for c in pool] == [ids[5], ids[4], ids[2]]
+
+
+def test_a_gate_verdict_is_tied_to_the_rubric_that_wrote_it(tmp_path):
+    from dailywallpaper.db import now_iso
+    from dailywallpaper.pipeline.materialize import GATE_PREFIX, rejection_is_live
+
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    wid = _local_row(cfg, conn, 0, version=None)
+    conn.commit()
+    pipeline = _local_pipeline(cfg, conn)
+
+    pipeline._record_rejection(wid, ["formulaic"], graded=True)
+
+    reason = conn.execute(
+        "select reason from rejections where wallpaper_id=?", (wid,)
+    ).fetchone()["reason"]
+    assert reason == f"{GATE_PREFIX}{PROMPT_VERSION}: formulaic"
+    assert rejection_is_live(reason, now_iso()) is True
+    # The same verdict written by an older rubric no longer applies.
+    assert rejection_is_live(f"{GATE_PREFIX}v0: formulaic", now_iso()) is False
+    # A verdict about the file, not the rubric, only ages out.
+    assert rejection_is_live("inspect: too small", now_iso()) is True
+    assert rejection_is_live(reason, "2020-01-01T00:00:00") is False
+
+
+def test_a_candidate_the_screen_rejects_leaves_the_pool_for_good(tmp_path):
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    cfg, conn, pipeline, budget = _pipeline(
+        tmp_path, ImageSession(), Provider([_scores(90, 10)]), clock
+    )
+    # A declared 100x100 thumbnail: far below any desktop resolution.
+    pipeline.sources = [Source([replace(_candidates()[0], width=100, height=100)])]
+
+    pipeline.prepare(clock.now())
+
+    row = conn.execute("select reason from rejections").fetchone()
+    assert row is not None
+    assert row["reason"].startswith(f"gate@{PROMPT_VERSION}: ")
+
+
+def test_a_candidate_the_gate_turns_down_leaves_the_pool_for_good(tmp_path):
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    cfg, conn, pipeline, budget = _pipeline(
+        tmp_path, ImageSession(), Provider([_scores(90, 90)]), clock
+    )
+
+    pipeline.prepare(clock.now())
+
+    row = conn.execute("select reason from rejections").fetchone()
+    assert row is not None
+    assert row["reason"] == f"gate@{PROMPT_VERSION}: formulaic"
+
+
+def test_a_gate_verdict_from_an_old_rubric_is_not_remembered(tmp_path):
+    """A provider failure falls back to a stale verdict; an answer to a
+    question nobody asks any more must not hide the picture for a month."""
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    # A v1 "sugar water" verdict: the gate of that day had nothing to say
+    # about it, and today's does, but the answer is not today's.
+    _local_row(cfg, conn, 0, version="v1", scores=_scores(90, 90))
+    conn.commit()
+    vision = VisionClient(Provider([]), conn, cfg.vision.pricing)  # every call raises
+    budget = BudgetGuard(conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, clock)
+    pipeline = RealPipeline(cfg, conn, SynthSession(), [Source([])], vision, budget)
+    cached = pipeline._cached_local_candidates({"image"}, 60)
+    assert len(cached) == 1
+    pipeline.sources = [Source(cached)]
+
+    pipeline.prepare(clock.now())
+
+    assert conn.execute("select 1 from rejections").fetchone() is None
+
+
 def test_a_wallpaper_rated_one_never_comes_back(tmp_path):
     import json
 

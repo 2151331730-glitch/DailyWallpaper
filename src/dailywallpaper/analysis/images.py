@@ -70,6 +70,12 @@ def hamming(a: str, b: str) -> int:
 
 def canonicalize(src: Path, dest_dir: Path) -> tuple[Path, str]:
     """Normalize to a <=1024px JPEG and name it by its content hash."""
+    # A disk pool rebuild feeds back files this function already produced:
+    # 58 of the 93 candidates in one measured rebuild. Re-decoding, re-encoding
+    # and re-hashing them bought nothing and rewrote the same bytes under the
+    # same name, on the thread a click waits behind.
+    if src.parent == dest_dir and len(src.stem) == 64:
+        return src, src.stem
     dest_dir.mkdir(parents=True, exist_ok=True)
     with Image.open(src) as im:
         converted = im.convert("RGB")

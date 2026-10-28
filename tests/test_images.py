@@ -33,6 +33,22 @@ def test_canonicalize_is_deterministic(tmp_path):
     assert first == second
 
 
+def test_a_rebuilt_candidate_is_not_re_encoded(tmp_path):
+    """The disk pool feeds canonical files back in; re-encoding them was 1 s
+    of every click's ~3 s rebuild."""
+    src = tmp_path / "big.png"
+    _checkerboard(2000, 1200).save(src)
+    out = tmp_path / "out"
+    dest, digest = canonicalize(src, out)
+    before = dest.stat().st_mtime_ns
+
+    again, again_digest = canonicalize(dest, out)
+
+    assert again == dest
+    assert again_digest == digest
+    assert dest.stat().st_mtime_ns == before
+
+
 def test_dhash_distance_small_for_resized_copies(tmp_path):
     # Coarse blocks, so downscaling to the 9x8 hash grid keeps the structure.
     base = _checkerboard(cell=64)
