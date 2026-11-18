@@ -2,8 +2,6 @@
 """Monthly spend guard backed by the api_usage ledger."""
 from __future__ import annotations
 
-from dailywallpaper.db import now_iso
-
 
 class BudgetGuard:
     """Tracks this month's spend and refuses calls that would exceed the cap.
@@ -47,13 +45,17 @@ class BudgetGuard:
         return True
 
     def prewrite_estimate(self, provider, model, purpose, estimate) -> int:
+        # Stamp the row with the guard's own clock, the one ``spent()`` reads
+        # the month from. ``now_iso()`` read the wall clock instead, so the
+        # two only agreed while both happened to sit in the same month.
+        stamp = self.clock.now().strftime("%Y-%m-%dT%H:%M:%S")
         cursor = self.conn.execute(
             """
             INSERT INTO api_usage(ts,run_id,provider,model,purpose,tokens_in,tokens_out,
                                   cost_cny,estimated,cache_hit,status_code,latency_ms)
             VALUES(?,?,?,?,?,0,0,?,1,0,0,0)
             """,
-            (now_iso(), self.run_id, provider, model, purpose, estimate),
+            (stamp, self.run_id, provider, model, purpose, estimate),
         )
         self.conn.commit()
         return int(cursor.lastrowid)

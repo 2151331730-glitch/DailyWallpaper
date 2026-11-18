@@ -209,6 +209,10 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         # dead CDN cost 30 s per candidate and the click looked broken.
         # Value is the failure time: the ban lapses after HOST_COOLDOWN_SECONDS.
         self._failed_hosts: dict[str, float] = {}
+        # Hosts this prepare could not reach at all (proxy gone, timeout).
+        # The pool is missing their candidates, so the day is rebuilt later
+        # instead of being marked prepared on what was left.
+        self._unreachable_hosts: set[str] = set()
         # Wallpapers the user rated 1-2; they never enter a pool again.
         self._banned: set[int] = set()
         # Why the last pick() came back empty; the tray shows this instead of
@@ -459,6 +463,7 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         # (``prepare_local``) is barred from spending.
         self._reanalyze_budget = None
         self._failed_hosts.clear()
+        self._unreachable_hosts.clear()
         self._banned = {
             int(row[0])
             for row in self.conn.execute(
@@ -546,7 +551,14 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         if self.shortlist:
             self._state_clear("empty_prepare_at")
             retries = int(self._state_number(f"prepare_retry_count_{day}") or 0)
-            if failed_sources and retries < MAX_PREPARE_RETRIES:
+            # A source that fetched fine can still lose every candidate when
+            # its image host drops out mid-pass (the proxy answering the probe
+            # at login, then restarting): 2026-11-17 and 11-18 both lost all
+            # twenty search results that way and never tried again that day.
+            missing = failed_sources + [
+                f"host {host}" for host in sorted(self._unreachable_hosts)
+            ]
+            if missing and retries < MAX_PREPARE_RETRIES:
                 # The pool is missing at least one source (probably the proxy
                 # was not up yet). Keep this pass but rebuild later instead of
                 # fixing the whole day on a snapshot taken before Wi-Fi.
@@ -556,7 +568,7 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
                 self._state_set(f"prepare_retry_count_{day}", str(retries + 1))
                 logger.info(
                     "pool incomplete ("
-                    + ", ".join(failed_sources)
+                    + ", ".join(missing)
                     + f"); retrying in {PREPARE_RETRY_SECONDS // 60} min"
                 )
             else:

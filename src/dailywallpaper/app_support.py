@@ -65,6 +65,18 @@ def rate_limited(exc: Exception) -> bool:
     return "429" in text or "1305" in text or "访问量过大" in text
 
 
+def network_unreachable(exc: BaseException) -> bool:
+    """True when the request never reached the host at all.
+
+    A refused proxy, a connect/read timeout, DNS or TLS trouble: the network
+    is the problem, not this one picture. A 404 or an oversized file says
+    nothing about the network and does not count.
+    """
+    return isinstance(
+        exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+    )
+
+
 def apply_path_for(candidate, canonical: Path) -> Path | None:
     """Where the applier should read the image from.
 

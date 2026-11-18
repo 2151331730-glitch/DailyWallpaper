@@ -773,10 +773,14 @@ def test_the_local_pool_frees_a_slot_for_every_picture_it_spends(tmp_path):
         " values('2026-10-18',?,0,0,90,'applied','2026-10-18T09:00:00')",
         (ids[0],),
     )
+    # Rejections age against the wall clock (``rejection_cutoff``), so a
+    # "fresh" one has to be fresh today; a fixed 2026-10-18 aged out a month
+    # after the test was written.
+    recent = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
     for wid, reason, when in (
-        (ids[1], f"gate@{PROMPT_VERSION}: formulaic", "2026-10-18T09:00:00"),
-        (ids[2], "gate@v0: formulaic", "2026-10-18T09:00:00"),  # older rubric
-        (ids[3], "inspect: too small", "2026-10-18T09:00:00"),
+        (ids[1], f"gate@{PROMPT_VERSION}: formulaic", recent),
+        (ids[2], "gate@v0: formulaic", recent),  # older rubric
+        (ids[3], "inspect: too small", recent),
         (ids[4], f"gate@{PROMPT_VERSION}: nsfw", "2020-01-01T00:00:00"),
     ):
         conn.execute(
@@ -1954,6 +1958,76 @@ def test_a_source_failure_schedules_a_retry_instead_of_locking_the_day(tmp_path)
     conn.commit()
     pipeline.prepare(clock.now())
 
+    assert conn.execute(
+        "select 1 from state where key='prepared_2026-10-18'"
+    ).fetchone() is not None
+
+
+class _ProxyDropsSession(ImageSession):
+    """Serves the first preview, then the proxy goes away.
+
+    The shape of 2026-11-17/18: the proxy answered the probe at login, the
+    fetch went through it, and seconds later every thumbnail failed with
+    ``ProxyError`` while Clash restarted.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.served = 0
+
+    def get(self, url, stream=True, timeout=30):
+        import requests
+
+        self.calls += 1
+        if self.served >= 1:
+            raise requests.exceptions.ProxyError("Unable to connect to proxy")
+        self.served += 1
+        return _Response(self.images[url])
+
+
+def test_a_proxy_that_drops_mid_pass_is_retried_not_written_off(tmp_path):
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    session = _ProxyDropsSession()
+    provider = Provider([_scores(90, 10)])
+    cfg, conn, pipeline, budget = _pipeline(tmp_path, session, provider, clock)
+
+    pipeline.prepare(clock.now())
+
+    # One preview made it; the host then failed once and the rest of its
+    # candidates were skipped instead of each waiting out the same failure.
+    assert session.calls == 2
+    assert len(pipeline.shortlist) == 1
+    assert conn.execute(
+        "select 1 from state where key='prepared_2026-10-18'"
+    ).fetchone() is None
+    assert conn.execute(
+        "select 1 from state where key='prepare_retry_at_2026-10-18'"
+    ).fetchone() is not None
+
+    # The retry runs once the proxy is back and completes the day.
+    conn.execute(
+        "update state set value='0' where key='prepare_retry_at_2026-10-18'"
+    )
+    conn.commit()
+    pipeline.session = ImageSession()
+    pipeline.prepare(clock.now())
+
+    assert len(pipeline.shortlist) == 3
+    assert conn.execute(
+        "select 1 from state where key='prepared_2026-10-18'"
+    ).fetchone() is not None
+
+
+def test_a_missing_picture_is_not_mistaken_for_a_dead_network(tmp_path):
+    # A 404 says nothing about the proxy: no host cool-down, no rebuild.
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    session = ImageSession(broken=["https://img/0.png"])
+    provider = Provider([_scores(90, 10)])
+    cfg, conn, pipeline, budget = _pipeline(tmp_path, session, provider, clock)
+
+    pipeline.prepare(clock.now())
+
+    assert session.calls == 3
     assert conn.execute(
         "select 1 from state where key='prepared_2026-10-18'"
     ).fetchone() is not None

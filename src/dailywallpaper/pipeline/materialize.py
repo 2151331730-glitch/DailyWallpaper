@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from dailywallpaper.analysis.images import download
 from dailywallpaper.analysis.prompts import PROMPT_VERSION
 from dailywallpaper.analysis.quality import inspect_image, required_resolution
+from dailywallpaper.app_support import network_unreachable
 from dailywallpaper.apply.windows_static import convert_to_jpeg
 from dailywallpaper.constants import MATERIALIZE_TOP_N
 
@@ -88,6 +89,24 @@ class MaterializeMixin:
             (wallpaper_id, reason, now_iso()),
         )
         self.conn.commit()
+
+    def _note_unreachable(self, host: str, exc: BaseException) -> bool:
+        """Cool a host down when the network, not the picture, failed.
+
+        The proxy often answers the probe at login and drops out seconds
+        later while Clash restarts. Every candidate on that host then failed
+        one by one (~2 s each), and the day was marked prepared on a pool
+        that had lost all of them. The host is skipped for the rest of the
+        pass and ``prepare`` schedules a rebuild instead.
+        """
+        if not host or not network_unreachable(exc):
+            return False
+        self._failed_hosts[host] = time.time()
+        unreachable = getattr(self, "_unreachable_hosts", None)
+        if unreachable is not None:
+            unreachable.add(host)
+        return True
+
     def _materialize(self, data_dir: Path, counters: dict) -> None:
         """Download the full image for the candidates that could be applied.
 
@@ -165,6 +184,7 @@ class MaterializeMixin:
             except Exception as exc:
                 if host:
                     self._failed_hosts[host] = time.time()
+                    self._note_unreachable(host, exc)
                 logger.warning(
                     f"full image for {decision.wallpaper_id} failed: {exc}"
                 )

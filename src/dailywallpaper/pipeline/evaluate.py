@@ -6,6 +6,7 @@ import json
 import logging
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dailywallpaper.analysis.calibration import calibrate_scores
 from dailywallpaper.analysis.desktop_fit import measure as measure_desktop_fit
@@ -229,11 +230,24 @@ class EvaluateMixin:
                         # and the minutes they take, for nothing.
                         preview = data_dir / "cache" / "preview" / f"{wallpaper_id}.jpg"
                         if not preview.is_file():
-                            preview = download(
-                                self.session,
-                                candidate.preview_url,
-                                preview,
-                            )
+                            host = urlparse(str(candidate.preview_url)).netloc
+                            if host and self._host_failed(host):
+                                # Unreachable a moment ago: the rebuild that
+                                # ``prepare`` schedules scores it instead.
+                                continue
+                            try:
+                                preview = download(
+                                    self.session,
+                                    candidate.preview_url,
+                                    preview,
+                                )
+                            except Exception as exc:
+                                if self._note_unreachable(host, exc):
+                                    logger.warning(
+                                        f"preview host {host} unreachable;"
+                                        " skipping its candidates this pass"
+                                    )
+                                raise
                             # The cap is a bandwidth guard, so only bytes
                             # actually fetched spend it. Counting cache hits
                             # let already-seen items exhaust the day's

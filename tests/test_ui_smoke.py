@@ -445,6 +445,50 @@ def test_a_queue_that_still_holds_candidates_is_not_rebuilt_from_scratch():
     assert calls == ["prepare_next"]
 
 
+def test_a_click_on_a_long_queue_still_parks_the_next_wallpaper(monkeypatch):
+    """2026-11-17 17:16: the click consumed the parked file, the queue still
+    held 36, and nothing was parked again -- the next click downloaded on the
+    spot (10.6 s) and the next boot waited two minutes for the network pass.
+    """
+    import threading
+    import time
+
+    from dailywallpaper.ui import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod, "_screen_is_busy", lambda: False)
+    worker, calls = _warming_worker(["candidate"] * 36)
+    parked_after_click = threading.Event()
+    pipeline = worker._machine.pipeline
+    original = pipeline.prepare_next
+
+    def prepare_next(now):
+        if calls.count("prepare_next") >= 1:  # the boot pass parks first
+            parked_after_click.set()
+        return original(now)
+
+    pipeline.prepare_next = prepare_next
+
+    class _Result:
+        action = "applied"
+        reason = ""
+
+    machine = worker._machine
+    machine.tick = lambda **kwargs: _Result()
+    worker.machine_factory = lambda: machine
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2
+        while "prepare_next" not in calls:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert worker.change_now() is True
+        assert parked_after_click.wait(2) is True
+    finally:
+        worker.stop()
+
+    assert "prepare_local" not in calls
+
+
 def test_worker_reports_busy_while_a_tick_runs():
     import threading
 

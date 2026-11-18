@@ -21,10 +21,6 @@ TICK_SECONDS = 60
 KEEP_ALIVE_SECONDS = 10
 # A tick longer than this is worth a log line even when nobody clicked.
 SLOW_TICK_SECONDS = 5.0
-# Below this many candidates left, the queue is topped up: the pool is
-# rebuilt only once it drains, and ``prepare_next`` parks (and downloads) the
-# head so the following click is a file copy rather than a download.
-REFILL_BELOW = 8
 
 
 def _set_thread_priority(below_normal: bool) -> None:
@@ -146,18 +142,15 @@ class Worker:
             try:
                 self._tick_once(manual=manual)
                 if self.last_action == "applied":
-                    # The queue moves down by one. Top it up from the disk
-                    # before it runs dry: that pass costs ~2 s and no paid
-                    # call, so it can run after every change without the next
-                    # click queueing behind a 34-65 s network fetch.
-                    pipeline = getattr(self._machine, "pipeline", None)
-                    remaining = len(getattr(pipeline, "shortlist", None) or [])
-                    if remaining < REFILL_BELOW:
-                        self._warm_shortlist()
-                    else:
-                        logger.info(
-                            f"shortlist still holds {remaining}; not refilling"
-                        )
+                    # The change usually consumed the parked wallpaper. Park
+                    # the next one now: skipping this while the queue was
+                    # still long left ``next_wallpaper`` empty, so every later
+                    # click downloaded on the spot (~10 s) and the next boot
+                    # waited out the whole two-minute network pass before the
+                    # desktop changed. ``_warm_shortlist`` only rebuilds from
+                    # disk when the queue is empty, so a long queue costs just
+                    # the one download for the parked file.
+                    self._warm_shortlist()
             finally:
                 self._working.clear()
                 with self._lock:
