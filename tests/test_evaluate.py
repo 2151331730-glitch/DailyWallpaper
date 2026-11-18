@@ -220,3 +220,39 @@ def test_cross_validate_ndcg_follows_the_rating_it_was_built_from():
     ev = _module()
     cv = ev.cross_validate(_eval_rows(), k=5, seed=7, pool_size=20)
     assert cv["weighted"]["ndcg_mean"] > cv["random"]["ndcg_mean"]
+
+
+def test_the_live_column_carries_the_curator_rules():
+    """The app ranks with avoid/boost on top of the blend; the report used to
+    score the bare rating profile, so those terms were never measured."""
+    from dailywallpaper.recommend.profile import PreferenceProfile
+
+    ev = _module()
+    rules = PreferenceProfile({}, {}, 0, avoid_tags=("anime",),
+                              boost_tags=("surreal",))
+    profile = PreferenceProfile({}, {}, 0)
+    plain = ev._scores_from_row(_eval_rows()[5])
+
+    from dataclasses import replace
+    boosted = replace(plain, style_tags=["surreal"])
+    avoided = replace(plain, style_tags=["anime"], creativity=10, formulaic=60)
+
+    base = ev.score_variants(plain, "wallhaven", profile, rules=rules)
+    up = ev.score_variants(boosted, "wallhaven", profile, rules=rules)
+    down = ev.score_variants(avoided, "wallhaven", profile, rules=rules)
+
+    assert "live" not in ev.score_variants(plain, "wallhaven", profile)
+    assert up["live"] - up["blend"] > base["live"] - base["blend"]
+    assert down["live"] - down["blend"] < base["live"] - base["blend"]
+
+
+def test_cross_validate_reports_the_live_column_when_rules_exist():
+    from dailywallpaper.recommend.profile import PreferenceProfile
+
+    ev = _module()
+    rules = PreferenceProfile({}, {}, 0, boost_tags=("dark",))
+    cv = ev.cross_validate(_eval_rows(), k=5, seed=7, pool_size=20,
+                           rules=rules)
+
+    assert 0.0 <= cv["live"]["accuracy_mean"] <= 1.0
+    assert 0.0 <= cv["live"]["ndcg_mean"] <= 1.0

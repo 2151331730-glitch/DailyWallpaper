@@ -2116,3 +2116,49 @@ def test_a_pending_retry_still_fires_after_the_day_has_changed(tmp_path):
     assert conn.execute(
         "select 1 from state where key='prepared_2026-10-18'"
     ).fetchone() is not None
+
+
+def test_the_daily_pass_keeps_enough_originals_for_an_offline_day(tmp_path):
+    """11-09..11-15: the image host dropped after the daily pass. Only the top
+    three originals had been fetched, so the rest of a 25-30 strong shortlist
+    could not be shown and the desktop ran on the one daily Bing picture.
+    """
+    from dailywallpaper.constants import MATERIALIZE_TOP_N
+
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    vision = VisionClient(Provider([_scores(90, 10)]), conn, cfg.vision.pricing)
+    budget = BudgetGuard(conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, clock)
+    count = MATERIALIZE_TOP_N + 2
+    candidates = [
+        Candidate(
+            "wallhaven", str(index + 1), "t", "p", f"https://img/{index}.png",
+            f"https://img/{index}.png", "image", 3840, 2160, 1000, [], {},
+        )
+        for index in range(count)
+    ]
+    pipeline = RealPipeline(
+        cfg, conn, BigSession(), [Source(candidates)], vision, budget
+    )
+    pipeline.prepare(clock.now())
+    assert len(pipeline.shortlist) == count
+
+    # The host is gone for every click after the daily pass.
+    class _Down:
+        def get(self, url, stream=True, timeout=30):
+            raise RuntimeError("connect timeout")
+
+    pipeline.session = _Down()
+    served = []
+    while True:
+        decision = pipeline.pick(clock.now())
+        if decision is None:
+            break
+        served.append(decision.wallpaper_id)
+
+    assert len(served) >= MATERIALIZE_TOP_N >= 10
+    assert all(pipeline.conn.execute(
+        "select source from wallpapers where id=?", (wid,)).fetchone()[0] == "wallhaven"
+        for wid in served)

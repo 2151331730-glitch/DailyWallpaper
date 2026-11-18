@@ -22,6 +22,13 @@ DAY = 86400
 # A wallpaper rated 4-5 is the user's own statement of taste. Losing the file
 # would also break ``repeat_pick`` on a day when the pool runs dry.
 FAVOURITE_MIN_RATING = 4
+# What the oldest-first trim deletes first. On 2026-11-18 the folder held 75
+# originals, 67 of them already shown; of 47 scored, never-shown candidates
+# exactly one still had its file, so a day without the image host could only
+# offer the one Bing picture that arrives daily. A shown picture is the one
+# the rotation will not pick again -- it goes before one that is still owed a
+# turn. (Favourites and the current / parked files stay protected regardless.)
+SPENT_FIRST = True
 
 
 def cleanup(data_dir: Path, cfg, conn=None, now: float | None = None) -> dict[str, int]:
@@ -32,7 +39,8 @@ def cleanup(data_dir: Path, cfg, conn=None, now: float | None = None) -> dict[st
 
     protected, protected_folders = _protected(conn, data_dir / "wallpapers")
     removed["wallpapers"] = _trim_files(
-        data_dir / "wallpapers", max(0, int(section.wallpapers_max)), protected
+        data_dir / "wallpapers", max(0, int(section.wallpapers_max)), protected,
+        spent=_spent(conn, data_dir / "wallpapers") if SPENT_FIRST else frozenset(),
     )
     # The previews and screening copies are re-derivable, so age is the right
     # rule there; the defaults are short enough to be felt.
@@ -100,12 +108,37 @@ def _protect_path(files: set[str], folders: set[str], path: Path) -> None:
             break
 
 
-def _trim_files(folder: Path, limit: int, protected: set[str]) -> int:
-    """Delete the oldest files beyond ``limit``; protected ones always stay."""
+def _spent(conn, wallpapers: Path) -> frozenset[str]:
+    """Files of wallpapers that were already applied (and their apply copies).
+
+    The rotation never picks these again, so they are the cheapest to lose.
+    """
+    if conn is None:
+        return frozenset()
+    try:
+        rows = conn.execute(
+            "select distinct wallpaper_id from decisions where status='applied'"
+        ).fetchall()
+    except Exception:  # an old database: fall back to plain age order
+        return frozenset()
+    spent = set()
+    for (wallpaper_id,) in rows:
+        for name in (f"{int(wallpaper_id)}.jpg", f"{int(wallpaper_id)}.apply.jpg"):
+            spent.add(str((wallpapers / name).resolve()))
+    return frozenset(spent)
+
+
+def _trim_files(folder: Path, limit: int, protected: set[str],
+                spent=frozenset()) -> int:
+    """Delete beyond ``limit``; protected ones always stay.
+
+    Kept first: what has not been shown yet, newest first; then what has,
+    newest first. Within each group that is the old oldest-first order.
+    """
     if not folder.is_dir():
         return 0
     files = [p for p in folder.iterdir() if p.is_file()]
-    files.sort(key=_mtime, reverse=True)
+    files.sort(key=lambda p: (str(p.resolve()) in spent, -_mtime(p)))
     removed = 0
     for index, path in enumerate(files):
         if index < limit or str(path.resolve()) in protected:

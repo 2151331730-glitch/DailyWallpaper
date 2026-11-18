@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 from dailywallpaper.analysis.scoring import (
+    BOOST_CAP,
+    BOOST_PER_TAG,
     CONTEXT_WEIGHT,
     EXPLORE_WEIGHT,
     FORMULAIC_PENALTY_CAP,
@@ -230,8 +232,8 @@ def test_a_surreal_mysterious_scene_is_boosted():
         "wallhaven", profile, [], 0,
     )
 
-    # Two hits x 6 points, still under the 18-point cap.
-    assert surreal.final == pytest.approx(plain.final + 12)
+    # Two hits, still under the cap.
+    assert surreal.final == pytest.approx(plain.final + 2 * BOOST_PER_TAG)
 
 
 def test_the_boost_is_capped():
@@ -246,7 +248,8 @@ def test_the_boost_is_capped():
         "wallhaven", profile, [], 0,
     )
 
-    assert stacked.final == pytest.approx(plain.final + 18)
+    assert stacked.final == pytest.approx(plain.final + BOOST_CAP)
+    assert 4 * BOOST_PER_TAG > BOOST_CAP  # the cap, not the count, decided
 
 
 def test_a_moody_picture_gets_a_bonus_on_a_rainy_night():

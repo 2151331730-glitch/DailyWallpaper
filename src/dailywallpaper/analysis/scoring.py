@@ -55,8 +55,18 @@ AVOID_CREATIVITY_EXEMPT = 60
 AVOID_FORMULAIC_LIMIT = 40
 # What the curator asked for more of (surreal / mysterious). Capped so a
 # picture cannot win by stacking tag words on a thin idea.
-BOOST_PER_TAG = 6
-BOOST_CAP = 18
+#
+# Small on purpose. The rating profile already learns these traits (on this
+# library "mysterious" and "dark" are among its strongest positive weights),
+# so a big rule bonus counts them twice. At 6 per tag / 18 cap it was the
+# largest single term in the score: 2026-11-18's 9721 ("3d-render, pastel,
+# surreal") won the day on +12 from two tag words and was rated 4. Measured
+# over 10 seeds x 5 folds of the real ratings (build/reco, scripts/evaluate.py
+# "live" column): 6/18 cost 0.008 pairwise accuracy and 0.011 NDCG@5 against
+# no boost at all, and put a <=4 picture first in 13.5% of day-sized pools;
+# 2/6 is the best of the scales tried on all three (11.2%).
+BOOST_PER_TAG = 2
+BOOST_CAP = 6
 # Desktop-fit (local brightness/edge measurement) nudges, it does not decide:
 # a beautiful picture that hides every icon should lose to a slightly worse
 # one that works on a desk, but only by a few points.

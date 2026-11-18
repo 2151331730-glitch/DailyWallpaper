@@ -111,3 +111,58 @@ def test_cleanup_runs_once_a_day(tmp_path):
     assert maybe_cleanup(tmp_path, cfg, conn, "2026-10-18") is not None
     _aged(old, 200)
     assert maybe_cleanup(tmp_path, cfg, conn, "2026-10-18") is None
+
+
+def _wallpaper(conn, wallpaper_id):
+    conn.execute(
+        "insert or ignore into wallpapers(id,source,source_id,created_at)"
+        " values(?,'wallhaven',?,'x')",
+        (wallpaper_id, str(wallpaper_id)),
+    )
+
+
+def _applied(conn, wallpaper_id):
+    _wallpaper(conn, wallpaper_id)
+    conn.execute(
+        "insert into decisions(decision_date,wallpaper_id,explore_score,"
+        "personalize_score,final_score,reason,status,created_at)"
+        " values('2026-11-01',?,0,0,0,'r','applied','x')",
+        (wallpaper_id,),
+    )
+
+
+def test_already_shown_originals_go_before_unshown_ones(tmp_path):
+    """2026-11-18: 67 of 75 kept originals were already shown, and of 47
+    never-shown candidates one still had its file. Without the image host the
+    day had nothing to offer but Bing. Shown pictures are never picked again;
+    they are what the cap should spend."""
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    shown_new = _aged(tmp_path / "wallpapers" / "1.jpg", 1)
+    shown_copy = _aged(tmp_path / "wallpapers" / "1.apply.jpg", 1)
+    unshown_old = _aged(tmp_path / "wallpapers" / "2.jpg", 20)
+    unshown_older = _aged(tmp_path / "wallpapers" / "3.jpg", 30)
+    _applied(conn, 1)
+    conn.commit()
+
+    removed = cleanup(tmp_path, _config(tmp_path, wallpapers_max=2), conn)
+
+    assert unshown_old.exists() and unshown_older.exists()
+    assert not shown_new.exists() and not shown_copy.exists()
+    assert removed["wallpapers"] == 2
+
+
+def test_a_shown_favourite_is_still_protected(tmp_path):
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    favourite = _aged(tmp_path / "wallpapers" / "1.jpg", 5)
+    unshown = _aged(tmp_path / "wallpapers" / "2.jpg", 1)
+    _applied(conn, 1)
+    conn.execute(
+        "insert into ratings(wallpaper_id,rating,created_at) values(1,9,'x')"
+    )
+    conn.commit()
+
+    cleanup(tmp_path, _config(tmp_path, wallpapers_max=1), conn)
+
+    assert favourite.exists() and unshown.exists()

@@ -11,8 +11,14 @@ BANNED_MAX_RATING = 2
 SOUND_KEY = "sound_enabled"
 # WE forgets its mute state on restart; the guard re-asserts it this often.
 SOUND_REASSERT_SECONDS = 60.0
-# Only the head of the ranked list is downloaded up front.
-MATERIALIZE_TOP_N = 3
+# Only the head of the ranked list is downloaded up front. Three was enough on
+# a day the image host stayed up; on a day it did not, the whole shortlist
+# beyond those three had no file, every click went to the host again, and the
+# day fell back to whatever happened to be on disk (11-09..11-15: 1-9 of 25-30
+# kept, and the desktop ran on Bing). Twelve keeps a few days of clicks
+# answerable offline for ~40 MB (full images average 3.2 MB here), and only
+# the daily network pass pays it -- a click never waits on these.
+MATERIALIZE_TOP_N = 12
 # Stop a prepare pass after this many rate-limit refusals in a row.
 RATE_LIMIT_ABORT_AFTER = 6
 # At most this many search intents are honoured per prepare; each one costs a

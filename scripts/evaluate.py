@@ -38,8 +38,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from dailywallpaper.analysis.scoring import (  # noqa: E402
     COLD_START_PRIOR,
     EXPLORE_WEIGHT,
+    FORMULAIC_BASE,
+    FORMULAIC_PENALTY,
+    FORMULAIC_PENALTY_CAP,
     PERSONALIZE_WEIGHT,
     PRIOR_STRENGTH,
+    avoid_penalty,
+    boost_score,
     explore_score,
     final_score,
     personalize_score,
@@ -48,6 +53,20 @@ from dailywallpaper.analysis.scoring import (  # noqa: E402
 from dailywallpaper.analysis.vision import VisionScores  # noqa: E402
 from dailywallpaper.recommend.profile import PreferenceProfile  # noqa: E402
 from dailywallpaper.recommend.sugar import SugarModel  # noqa: E402
+
+
+def _rules():
+    """The curator's avoid/boost rules, the same ones the app layers on top.
+
+    None when there is no seed file (a fresh checkout): the report then simply
+    has no "live" column instead of measuring rules that are not in force.
+    """
+    try:
+        from dailywallpaper.curation.seed import load_seed, seed_profile
+    except Exception:
+        return None
+    seed = load_seed()
+    return seed_profile(seed) if seed is not None else None
 
 
 def _sugar_model(path: Path | None = None):
@@ -211,7 +230,8 @@ def kfold_split(rows, k: int = 5, seed: int = SEED):
 
 def cross_validate(rows, k: int = 5, seed: int = SEED, min_gap: int = 1,
                    sugar=None, pool_size: int = POOL_SIZE,
-                   top_k: int = TOP_K, min_pool: int | None = None) -> dict:
+                   top_k: int = TOP_K, min_pool: int | None = None,
+                   rules=None) -> dict:
     """Pairwise accuracy and pool-level NDCG@5, both averaged over the folds.
 
     The profile is rebuilt from the training folds every time, so a picture
@@ -230,7 +250,7 @@ def cross_validate(rows, k: int = 5, seed: int = SEED, min_gap: int = 1,
         profile = PreferenceProfile.from_ratings(train, datetime.now().astimezone())
         scored = [
             (score_variants(_scores_from_row(row), row["source"], profile,
-                            sugar=sugar), row["rating"])
+                            sugar=sugar, rules=rules), row["rating"])
             for row in test
         ]
         if not scored:
@@ -314,7 +334,8 @@ def _json(raw, fallback):
 
 
 def score_variants(scores: VisionScores, source: str, profile,
-                   weather_code: int = 0, sugar=None) -> dict[str, float]:
+                   weather_code: int = 0, sugar=None,
+                   rules=None) -> dict[str, float]:
     """The strategies worth comparing, on exactly the same picture.
 
     ``personalize`` carries the same cold-start smoothing the weighted score
@@ -345,6 +366,23 @@ def score_variants(scores: VisionScores, source: str, profile,
     if sugar is not None:
         tags = list(scores.style_tags) + list(scores.mood_tags)
         variants["sugar"] = blend - sugar_penalty(sugar.score(tags))
+    if rules is not None:
+        # What the app actually ranks with: the sugar penalty (or the
+        # formulaic nudge without a model) plus the curator's avoid and boost
+        # rules. ``weighted`` above uses the bare rating profile, which has no
+        # rules, so until this column existed the boost/avoid terms -- worth up
+        # to 18 and 12+ points -- were never measured at all.
+        tags = list(scores.style_tags) + list(scores.mood_tags)
+        nudge = (
+            sugar_penalty(sugar.score(tags)) if sugar is not None
+            else min(FORMULAIC_PENALTY_CAP,
+                     FORMULAIC_PENALTY * max(0, scores.formulaic - FORMULAIC_BASE))
+        )
+        variants["live"] = (
+            blend - nudge
+            - avoid_penalty(scores, rules.avoid_tags, rules.soft_avoid_tags)
+            + boost_score(scores, rules.boost_tags)
+        )
     return variants
 
 
@@ -400,12 +438,13 @@ def data_quality(rows) -> dict:
 # ------------------------------------------------------------ evaluation ---
 
 def evaluate(test_rows, profile, seed: int = SEED, pool_size: int = POOL_SIZE,
-             top_k: int = TOP_K, sugar=None) -> dict:
+             top_k: int = TOP_K, sugar=None, rules=None) -> dict:
     """NDCG@5 per pseudo-pool, averaged; plus a whole-split Spearman."""
     scored = []
     for row in test_rows:
         scores = _scores_from_row(row)
-        variants = score_variants(scores, row["source"], profile, sugar=sugar)
+        variants = score_variants(scores, row["source"], profile, sugar=sugar,
+                                  rules=rules)
         scored.append((dict(row), variants))
 
     pools = make_pools(scored, size=pool_size, seed=seed)
@@ -495,6 +534,7 @@ def render_report(summary, quality, history, stats, cv) -> str:
         "blend": f"{mix} 纯混合",
         "weighted": f"{mix} + 惩罚（原状）",
         "sugar": f"{mix} + 糖水判别式",
+        "live": f"{mix} + 糖水 + 避开 / 偏好关键词（线上实际排序）",
     }
     available = [name for name in strategy_labels if name in cv]
     best_label = strategy_labels[
@@ -560,7 +600,8 @@ def render_report(summary, quality, history, stats, cv) -> str:
         *[
             f"| {strategy_labels[name]} | {cv[name]['accuracy_mean']:.3f} "
             f"(±{cv[name]['accuracy_sd']:.3f}) |"
-            for name in ("explore", "personalize", "blend", "weighted", "sugar")
+            for name in ("explore", "personalize", "blend", "weighted", "sugar",
+                         "live")
             if name in cv
         ],
         "",
@@ -583,8 +624,10 @@ def render_report(summary, quality, history, stats, cv) -> str:
         "blend": f"{mix} 纯混合",
         "weighted": f"{mix} + 惩罚（不含糖水模型）",
         "sugar": f"{mix} + 糖水判别式",
+        "live": f"{mix} + 糖水 + 避开 / 偏好关键词（线上实际排序）",
     }
-    order = ("random", "explore", "personalize", "blend", "weighted", "sugar")
+    order = ("random", "explore", "personalize", "blend", "weighted", "sugar",
+             "live")
     for name in order:
         if name not in cv:
             continue
@@ -596,7 +639,7 @@ def render_report(summary, quality, history, stats, cv) -> str:
             f"{'—' if spearman is None else _fmt(spearman)} |"
         )
     scored_names = [name for name in ("explore", "personalize", "blend",
-                                      "weighted", "sugar") if name in cv]
+                                      "weighted", "sugar", "live") if name in cv]
     best = max(scored_names, key=lambda name: cv[name]["ndcg_mean"])
     lines += [
         "",
@@ -678,9 +721,11 @@ def main(argv=None) -> int:
 
     profile = PreferenceProfile.from_ratings(train, datetime.now().astimezone())
     sugar = _sugar_model()
-    summary = evaluate(test, profile, args.seed, args.pool_size, sugar=sugar)
+    rules = _rules()
+    summary = evaluate(test, profile, args.seed, args.pool_size, sugar=sugar,
+                       rules=rules)
     cv = cross_validate(rows, k=args.folds, seed=args.seed, sugar=sugar,
-                        pool_size=args.pool_size, top_k=TOP_K)
+                        pool_size=args.pool_size, top_k=TOP_K, rules=rules)
     quality = data_quality(rows)
     history = history_check(conn, profile)
 
