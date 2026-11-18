@@ -72,7 +72,20 @@ def main(argv=None, app_factory=None, run_gui=None, instance_name=None) -> int:
         action="store_true",
         help="关闭 Wallpaper Engine 的开机自启动后退出（安装程序会调用它）",
     )
+    parser.add_argument(
+        "--import-steam-key",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help=argparse.SUPPRESS,  # the installer's "关联 Steam" page uses it
+    )
     args = parser.parse_args(argv)
+    if args.import_steam_key is not None:
+        # Runs inside the installer, before the tray exists: no config, no
+        # single-instance mutex, no logging setup -- store the key and leave.
+        from dailywallpaper.steam_key import import_from_file
+
+        return import_from_file(args.import_steam_key)
     if args.forget:
         # Uninstall must not leave the Zhipu/Steam keys in the Windows
         # credential manager, where a reinstall would silently reuse them.

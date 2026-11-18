@@ -57,16 +57,20 @@
 ## 第四步：安装 Mural 每日壁纸
 
 1. 双击 `Mural-Setup-x.x.x.exe`，**不需要管理员权限**
-2. 首次启动填视觉模型 API key（默认 DeepSeek，`platform.deepseek.com` 申请；
+2. 安装向导里有一页 **「关联 Steam（可选）」**：会显示找没找到 Steam、记住登录的
+   账号、Wallpaper Engine 装没装。没装的话点「在 Steam 打开 Wallpaper Engine」直接去
+   商店页，装好后点「重新检测」；已经装了，那个按钮就变成「去创意工坊订阅更多壁纸」。这一页也可以顺手填 Steam Web API key（见下一节，
+   点「申请 key…」打开申请页），留空直接下一步
+3. 首次启动填视觉模型 API key（默认 DeepSeek，`platform.deepseek.com` 申请；
    想用智谱就把 `config.toml` 的 `[vision] provider` 改成 `"zhipu"`）
-3. 如果程序在电脑上找到了 Wallpaper Engine，接着还会**可选地**问你一次 Steam Web API
-   key（见下一节）；留空直接跳过，不影响使用。第一张壁纸照常换
-4. 首次运行的环境检查会直接告诉你：
+4. 安装时没填 Steam key、而程序在电脑上找到了 Wallpaper Engine 的话，首次启动还会
+   **可选地**再问一次；留空直接跳过，不影响使用。第一张壁纸照常换
+5. 首次运行的环境检查会直接告诉你：
    - 有没有找到 Wallpaper Engine
    - Steam 商店和社区能不能打开
    - 创意工坊订阅了几项
    - 有没有填 Steam Web API key
-5. 正常情况下路径已经自动填好，直接用即可
+6. 正常情况下路径已经自动填好，直接用即可
 
 ---
 
@@ -83,7 +87,7 @@ Steam Web API key** 补填或更换。
 | `[steam_workshop] enabled` | `false` | 编辑 `config.toml` |
 | `[steam_workshop] steam_account` | 空 | 编辑 `config.toml`，填 Steam 登录名 |
 | SteamCMD 已安装并登录过一次 | 无 | 解开 SteamCMD，用它登录（匿名登录下载不了付费游戏的工坊内容） |
-| Steam Web API key | 空 | 首次运行弹窗，或设置页 |
+| Steam Web API key | 空 | 安装向导「关联 Steam」页、首次运行弹窗，或设置页 |
 
 **安装版没有前三项的配置界面**，要手动来：SteamCMD 放到
 `%LOCALAPPDATA%\Mural\tools\steamcmd\steamcmd.exe`（或把路径写进
@@ -105,7 +109,7 @@ Steam Web API key** 补填或更换。
    （国内直连打不开，先开 Watt Toolkit 的"商店/社区加速"，或用 Pigeon 走代理）
 2. 「域名」一栏填 `localhost`（只是注册用，不做验证），同意条款后点注册
 3. 复制那串 32 位字符
-4. 粘贴到首次运行的弹窗，或 **设置页 → Steam Web API key**，点「保存」
+4. 粘贴到安装向导的「关联 Steam」页、首次运行的弹窗，或 **设置页 → Steam Web API key**，点「保存」
    （key 存在 Windows 凭据管理器里，不写进任何配置文件，界面上也不再显示）
 
 > 这一步只认你登录 Steam 的那个账号，key 别外传。换机器或重装 Steam 后可以

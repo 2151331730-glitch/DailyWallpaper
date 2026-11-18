@@ -67,7 +67,8 @@ def test_installer_deletes_only_its_own_name():
     iss = (ROOT / "installer.iss").read_text(encoding="utf-8")
 
     assert f'#define MyAppExeName "{identity.PRODUCT_NAME}.exe"' in iss
-    assert f"dist\\{identity.PRODUCT_NAME}\\" in iss
+    assert f'#define PayloadDir "dist\\{identity.PRODUCT_NAME}"' in iss
+    assert 'Source: "{#PayloadDir}\\*"' in iss
     assert f"{{localappdata}}\\Programs\\{identity.PRODUCT_NAME}" in iss
     # The Run value removed on uninstall, and the data folder it offers to wipe.
     assert f"'{identity.PRODUCT_NAME}');" in iss

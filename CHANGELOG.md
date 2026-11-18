@@ -2,6 +2,17 @@
 
 ## 未发布
 
+### 新增
+
+- **安装包新增「关联 Steam（可选）」页**（在「初始审美筛选」之后、「WE 开机自启动」之前）：
+  读注册表找 Steam（`SteamPath`）、当前记住登录的账号（`AutoLoginUser`），按
+  `libraryfolders.vdf` 逐个库找 Wallpaper Engine，把找到了什么写在页上。按钮跟着检测结果走：
+  没装 WE 在 Steam 客户端打开商店页，装了就打开 WE 的创意工坊去订阅，没装 Steam 则开网页版
+  商店；「重新检测」刷新。可选填 Steam Web API key，32 位十六进制才放行；已保存过的留空不动。key 不上命令行：安装程序写进自己的 `{tmp}`，
+  调隐藏参数 `Mural.exe --import-steam-key <文件>` 存进凭据管理器，`finally` 里删文件；
+  应用侧只读不删，不建配置、不抢单实例锁。存进去以后首次运行就不会再问这一格。
+  `installer.iss` 的载荷目录改成 `PayloadDir`（默认 `dist\Mural`），试装包可另指目录。
+
 ### 修复
 
 - **点「换一张」之后不再丢掉预选的下一张**：点击会消费 `next_wallpaper`，但队列还剩

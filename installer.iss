@@ -9,6 +9,11 @@
 #define MyAppVersion "1.2.2"
 #define MyAppPublisher "郭欣哈"
 #define MyAppExeName "Mural.exe"
+; A trial build can package a payload frozen elsewhere without touching the
+; release one: ISCC /DPayloadDir=build\trial\dist\Mural /Obuild\trial installer.iss
+#ifndef PayloadDir
+  #define PayloadDir "dist\Mural"
+#endif
 
 [Setup]
 AppId={{8F3C9E2A-4B71-4C2D-9E55-1A2B3C4D5E6F}
@@ -52,7 +57,7 @@ Name: "likeseed"; Description: "把我已订阅的 Wallpaper Engine 壁纸标记
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "dist\Mural\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "docs\STEAM_SETUP.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
@@ -107,6 +112,297 @@ end;
 var
   SeedPage: TInputOptionWizardPage;
   WePage: TInputOptionWizardPage;
+  SteamPage: TWizardPage;
+  SteamStatus: TNewStaticText;
+  SteamKeyEdit: TNewEdit;
+  SteamStoreButton: TNewButton;
+  SteamStoreUrl: String;
+
+const
+  WeAppId = '431960';
+  SteamKeyUrl = 'https://steamcommunity.com/dev/apikey';
+
+{ ---- 关联 Steam -------------------------------------------------------
+  The app finds Steam on its own at first launch; this page only shows the
+  user what it will find, sends them to the right Steam page when Wallpaper
+  Engine is missing, and takes the optional Web API key up front instead of
+  in a dialog after the first wallpaper. Nothing here is required. }
+
+function SteamRoot(): String;
+var
+  Path: String;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKCU, 'Software\Valve\Steam', 'SteamPath', Path) then
+    if not RegQueryStringValue(HKLM32, 'SOFTWARE\Valve\Steam', 'InstallPath', Path) then
+      Path := '';
+  StringChangeEx(Path, '/', '\', True);
+  if (Path <> '') and DirExists(Path) then
+    Result := RemoveBackslashUnlessRoot(Path);
+end;
+
+function SteamAccount(): String;
+var
+  Name: String;
+begin
+  { The login name Steam signs in with automatically: what "linked" means to
+    the user. Empty when nobody chose "remember me". }
+  if not RegQueryStringValue(HKCU, 'Software\Valve\Steam', 'AutoLoginUser',
+       Name) then
+    Name := '';
+  Result := Name;
+end;
+
+function WeDirIn(Library: String): String;
+var
+  Dir: String;
+begin
+  Result := '';
+  Dir := AddBackslash(Library) + 'steamapps\common\wallpaper_engine';
+  if FileExists(Dir + '\wallpaper32.exe') or FileExists(Dir + '\wallpaper64.exe') then
+    Result := Dir;
+end;
+
+function FindWallpaperEngine(Root: String): String;
+var
+  Lines: TArrayOfString;
+  I, Q: Integer;
+  Line, Value: String;
+begin
+  { Same search as steam_env.library_folders: the main library first, then
+    every "path" listed in libraryfolders.vdf. }
+  Result := '';
+  if Root = '' then
+    Exit;
+  Result := WeDirIn(Root);
+  if Result <> '' then
+    Exit;
+  if not LoadStringsFromFile(Root + '\steamapps\libraryfolders.vdf', Lines) then
+    Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if Pos('"path"', Line) <> 1 then
+      Continue;
+    Value := Trim(Copy(Line, 7, Length(Line)));
+    if (Length(Value) < 2) or (Value[1] <> '"') then
+      Continue;
+    Value := Copy(Value, 2, Length(Value) - 1);
+    Q := Pos('"', Value);
+    if Q > 0 then
+      Value := Copy(Value, 1, Q - 1);
+    StringChangeEx(Value, '\\', '\', True);
+    Result := WeDirIn(Value);
+    if Result <> '' then
+      Exit;
+  end;
+end;
+
+procedure RefreshSteamStatus();
+var
+  Root, Account, WeDir, Text: String;
+begin
+  Root := SteamRoot();
+  Account := SteamAccount();
+  WeDir := FindWallpaperEngine(Root);
+  if Root = '' then
+  begin
+    Text := 'Steam：没有找到。' + #13#10 +
+      '动态壁纸和创意工坊需要 Steam 上的 Wallpaper Engine（约 ¥19）；' +
+      '不装也能用，只换静态图。';
+    SteamStoreButton.Caption := '打开 Wallpaper Engine 商店页';
+    SteamStoreUrl := 'https://store.steampowered.com/app/' + WeAppId + '/';
+  end
+  else
+  begin
+    Text := 'Steam：已找到（' + Root + '）';
+    if Account <> '' then
+      Text := Text + #13#10 + '登录账号：' + Account
+    else
+      Text := Text + #13#10 + '登录账号：没有记住登录，打开 Steam 登录一次即可';
+    { steam:// opens the page inside the client the user is signed in to,
+      which is where buying and subscribing happen anyway. }
+    if WeDir <> '' then
+    begin
+      Text := Text + #13#10 +
+        'Wallpaper Engine：已安装，已订阅的创意工坊壁纸会自动加入候选。';
+      SteamStoreButton.Caption := '去创意工坊订阅更多壁纸';
+      SteamStoreUrl := 'steam://url/SteamWorkshopPage/' + WeAppId;
+    end
+    else
+    begin
+      Text := Text + #13#10 + 'Wallpaper Engine：没有安装（Steam 商店约 ¥19）；' +
+        '装好后程序下次启动会自动找到它。';
+      SteamStoreButton.Caption := '在 Steam 打开 Wallpaper Engine';
+      SteamStoreUrl := 'steam://store/' + WeAppId;
+    end;
+  end;
+  SteamStatus.Caption := Text;
+end;
+
+procedure OpenUrl(Url: String);
+var
+  ErrorCode: Integer;
+begin
+  if not ShellExec('open', Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    MsgBox('没能打开：' + Url, mbInformation, MB_OK);
+end;
+
+procedure SteamStoreClick(Sender: TObject);
+begin
+  OpenUrl(SteamStoreUrl);
+end;
+
+procedure SteamKeyClick(Sender: TObject);
+begin
+  OpenUrl(SteamKeyUrl);
+end;
+
+procedure SteamRefreshClick(Sender: TObject);
+begin
+  RefreshSteamStatus();
+end;
+
+function IsHexKey(Key: String): Boolean;
+var
+  I: Integer;
+begin
+  { steam_key.looks_valid: 32 hexadecimal characters. }
+  Result := Length(Key) = 32;
+  if not Result then
+    Exit;
+  for I := 1 to Length(Key) do
+    if Pos(Key[I], '0123456789abcdefABCDEF') = 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;
+
+function SteamKey(): String;
+begin
+  if (SteamKeyEdit = nil) or WizardSilent then
+    Result := ''
+  else
+    Result := Trim(SteamKeyEdit.Text);
+end;
+
+procedure CreateSteamPage(AfterID: Integer);
+var
+  KeyButton, RefreshButton: TNewButton;
+  KeyLabel, KeyNote: TNewStaticText;
+  Top: Integer;
+begin
+  SteamPage := CreateCustomPage(AfterID,
+    '关联 Steam（可选）',
+    '用上你在 Steam 上的 Wallpaper Engine 和创意工坊订阅。不关联也能正常使用。');
+
+  SteamStatus := TNewStaticText.Create(SteamPage);
+  SteamStatus.Parent := SteamPage.Surface;
+  SteamStatus.AutoSize := False;
+  SteamStatus.WordWrap := True;
+  SteamStatus.Left := 0;
+  SteamStatus.Top := 0;
+  SteamStatus.Width := SteamPage.SurfaceWidth;
+  SteamStatus.Height := ScaleY(68);
+
+  Top := SteamStatus.Top + SteamStatus.Height + ScaleY(6);
+  { The caption follows what was found (RefreshSteamStatus sets it). }
+  SteamStoreButton := TNewButton.Create(SteamPage);
+  SteamStoreButton.Parent := SteamPage.Surface;
+  SteamStoreButton.Left := 0;
+  SteamStoreButton.Top := Top;
+  SteamStoreButton.Width := ScaleX(210);
+  SteamStoreButton.Height := ScaleY(25);
+  SteamStoreButton.OnClick := @SteamStoreClick;
+
+  RefreshButton := TNewButton.Create(SteamPage);
+  RefreshButton.Parent := SteamPage.Surface;
+  RefreshButton.Caption := '重新检测';
+  RefreshButton.Left := SteamStoreButton.Left + SteamStoreButton.Width + ScaleX(8);
+  RefreshButton.Top := Top;
+  RefreshButton.Width := ScaleX(90);
+  RefreshButton.Height := ScaleY(25);
+  RefreshButton.OnClick := @SteamRefreshClick;
+
+  Top := Top + SteamStoreButton.Height + ScaleY(12);
+  KeyLabel := TNewStaticText.Create(SteamPage);
+  KeyLabel.Parent := SteamPage.Surface;
+  KeyLabel.Caption := 'Steam Web API key（可选，留空跳过）：';
+  KeyLabel.Left := 0;
+  KeyLabel.Top := Top;
+
+  Top := Top + KeyLabel.Height + ScaleY(4);
+  SteamKeyEdit := TNewEdit.Create(SteamPage);
+  SteamKeyEdit.Parent := SteamPage.Surface;
+  SteamKeyEdit.PasswordChar := '*';
+  SteamKeyEdit.Left := 0;
+  SteamKeyEdit.Top := Top;
+  SteamKeyEdit.Width := SteamPage.SurfaceWidth - ScaleX(128);
+
+  KeyButton := TNewButton.Create(SteamPage);
+  KeyButton.Parent := SteamPage.Surface;
+  KeyButton.Caption := '申请 key…';
+  KeyButton.Left := SteamKeyEdit.Left + SteamKeyEdit.Width + ScaleX(8);
+  KeyButton.Top := Top - ScaleY(1);
+  KeyButton.Width := ScaleX(120);
+  KeyButton.Height := ScaleY(25);
+  KeyButton.OnClick := @SteamKeyClick;
+
+  Top := Top + SteamKeyEdit.Height + ScaleY(6);
+  KeyNote := TNewStaticText.Create(SteamPage);
+  KeyNote.Parent := SteamPage.Surface;
+  KeyNote.AutoSize := False;
+  KeyNote.WordWrap := True;
+  KeyNote.Left := 0;
+  KeyNote.Top := Top;
+  KeyNote.Width := SteamPage.SurfaceWidth;
+  KeyNote.Height := ScaleY(64);
+  KeyNote.Caption :=
+    '申请页的「域名」填 localhost。key 只存进 Windows 凭据管理器；已保存过的留空即不改动，' +
+    '以后也能在「设置」里更换。' + #13#10 +
+    '只用已订阅的壁纸用不到它；线上创意工坊另需 SteamCMD（见 docs\STEAM_SETUP.md）。';
+
+  RefreshSteamStatus();
+end;
+
+procedure StoreSteamKey(Key: String);
+var
+  Path: String;
+  ResultCode: Integer;
+  Stored: Boolean;
+begin
+  { The key goes through a file in Setup's private temp folder, not the
+    command line, which any process on the machine can read. The app only
+    reads the file; it is removed here whatever happens. }
+  Path := ExpandConstant('{tmp}\steam_key.txt');
+  Stored := False;
+  try
+    if SaveStringToFile(Path, Key, False) then
+      Stored := Exec(ExpandConstant('{app}\{#MyAppExeName}'),
+        '--import-steam-key "' + Path + '"', ExpandConstant('{app}'),
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  finally
+    DeleteFile(Path);
+  end;
+  if not Stored then
+    MsgBox('Steam Web API key 没能保存到 Windows 凭据管理器。' + #13#10 +
+      '可以稍后在程序的「设置 → Steam Web API key」里再填。',
+      mbInformation, MB_OK);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (SteamPage <> nil) and (CurPageID = SteamPage.ID) and (SteamKey() <> '')
+     and not IsHexKey(SteamKey()) then
+  begin
+    MsgBox('这不像 Steam Web API key。' + #13#10 +
+      '正确的 key 是 32 位，只含数字 0-9 和字母 A-F。' + #13#10 +
+      '可以重新复制一次，或者留空跳过。', mbError, MB_OK);
+    Result := False;
+  end;
+end;
 
 procedure InitializeWizard;
 var
@@ -132,12 +428,16 @@ begin
   if Pos('"use_seed": false', Existing) > 0 then
     SeedPage.Values[0] := False;
 
+  { Link Steam first: whether Wallpaper Engine is there at all is what the
+    autostart question on the next page is about. }
+  CreateSteamPage(SeedPage.ID);
+
   { Wallpaper Engine starts through an auto-start Windows service, before
     Explorer is up, and puts its own live wallpaper back at every login: that
     is the old image a new user sees for the first half minute. Turning it off
     is the only way to make the boot show this app's wallpaper from the start.
     The choice is remembered so an upgrade does not silently undo it. }
-  WePage := CreateInputOptionPage(SeedPage.ID,
+  WePage := CreateInputOptionPage(SteamPage.ID,
     'Wallpaper Engine 的开机自启动',
     '要不要关闭 Wallpaper Engine 的开机自启动？',
     'Wallpaper Engine 会在登录时（比桌面出现还早）恢复它自己的动态壁纸，' +
@@ -336,6 +636,8 @@ begin
     DirName := ExpandConstant('{localappdata}\Mural');
     ForceDirectories(DirName);
     WriteInstallPrefs(DirName);
+    if SteamKey() <> '' then
+      StoreSteamKey(SteamKey());
     if WantDisableWe() then
       DisableWeAutostart();
     if WizardIsTaskSelected('darktaskbar') then
