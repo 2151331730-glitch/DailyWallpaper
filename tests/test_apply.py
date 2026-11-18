@@ -386,103 +386,6 @@ def test_a_dynamic_apply_does_not_close_wallpaper_engine_first(tmp_path):
     assert service.apply(wid, project) is True
 
 
-class _ComeBackWe(_FakeWe):
-    """WE that is closed and immediately takes the desktop again.
-
-    What the post-apply recheck exists for: the Windows wallpaper still names
-    our picture while WE draws over it, so only WE's own rendering state says
-    a takeover happened.
-    """
-
-    def close(self):
-        self.closed += 1
-        return self.close_ok
-
-
-def _recheck_service(tmp_path, we, delays=(5, 30)):
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    old = tmp_path / "old.jpg"
-    old.write_bytes(b"x")
-    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    slept = []
-    service = ApplyService(
-        conn,
-        _FakeApplier(wallpaper=str(old)),
-        we=we,
-        recheck_delays=delays,
-        sleep=slept.append,
-        spawn=lambda target: target(),
-    )
-    return service, wid, slept
-
-
-def test_a_static_apply_rechecks_for_a_we_takeover_at_5s_and_30s(tmp_path):
-    we = _ComeBackWe()
-    service, wid, slept = _recheck_service(tmp_path, we)
-
-    assert service.apply(wid, tmp_path / "new.jpg") is True
-
-    assert slept == [5, 25]
-    # Once before the static apply, then once per recheck.
-    assert we.closed == 3
-    assert len(service.applier.applied) == 3
-
-
-def test_no_recheck_happens_when_we_has_no_wallpaper(tmp_path):
-    we = _FakeWe(current="")
-    service, wid, slept = _recheck_service(tmp_path, we)
-
-    assert service.apply(wid, tmp_path / "new.jpg") is True
-
-    assert slept == [5, 25]
-    assert we.closed == 0
-    assert len(service.applier.applied) == 1
-
-
-def test_a_dynamic_apply_is_not_rechecked(tmp_path):
-    from dailywallpaper.apply.we_applier import WeApplier
-
-    class Control:
-        def __init__(self):
-            self.current_value = "D:/we/old/project.json"
-
-        def current(self):
-            return self.current_value
-
-        def open(self, file, monitor=0):
-            self.current_value = _resolve_package(file)
-            return True
-
-    project = tmp_path / "111" / "project.json"
-    project.parent.mkdir()
-    project.write_bytes(b"x")
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute("insert into wallpapers(source,source_id,media_type,created_at)"
-                 " values('we_workshop','111','scene','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    control = Control()
-    slept = []
-    service = ApplyService(
-        conn,
-        _FakeApplier(),
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None),
-        recheck_delays=(5, 30),
-        sleep=slept.append,
-        spawn=lambda target: target(),
-    )
-
-    assert service.apply(wid, project) is True
-    # No static recheck delays (5, 30); the black beat restores on its own
-    # schedule and is not a recheck.
-    assert not any(delay in (5, 30) for delay in slept)
-
-
 def test_a_live_swap_paints_the_desktop_black_first(tmp_path):
     # Between two live wallpapers WE unloads one before the other is ready.
     # The desktop is painted black first so that gap is a black beat instead
@@ -514,7 +417,6 @@ def test_a_live_swap_paints_the_desktop_black_first(tmp_path):
         applier,
         we=control,
         dynamic_applier=WeApplier(control, sleep=lambda s: None),
-        recheck_delays=(5, 30),
         sleep=lambda s: None,
         spawn=lambda target: target(),
     )
@@ -549,7 +451,6 @@ def test_a_failed_live_swap_restores_the_desktop_immediately(tmp_path):
         we=control,
         dynamic_applier=WeApplier(control, sleep=lambda s: None,
                                   attempts=1, interval=0.01),
-        recheck_delays=(5, 30),
         sleep=waits.append,
         spawn=lambda target: target(),
     )
@@ -664,37 +565,6 @@ def test_a_pending_blackout_restore_cannot_overwrite_a_still_picture(tmp_path):
     assert applier.restored == []
 
 
-def test_a_failing_recheck_is_swallowed(tmp_path):
-    class Flaky(_FakeApplier):
-        def __init__(self, fail_from=1):
-            super().__init__()
-            self.calls = 0
-            self.fail_from = fail_from
-
-        def apply(self, image, style="fill"):
-            self.calls += 1
-            if self.calls > self.fail_from:
-                raise OSError("WE came back mid-recheck")
-            return super().apply(image, style)
-
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    service = ApplyService(
-        conn,
-        Flaky(),
-        we=_FakeWe(),
-        recheck_delays=(5, 30),
-        sleep=lambda s: None,
-        spawn=lambda target: target(),
-    )
-
-    assert service.apply(wid, tmp_path / "new.jpg") is True
-    assert conn.execute("select count(*) from change_log").fetchone()[0] == 1
-
-
 def _logged_wallpaper(conn, image_path, media_type="image"):
     conn.execute(
         "insert into wallpapers(source,source_id,local_path,media_type,created_at)"
@@ -712,7 +582,7 @@ def _logged_wallpaper(conn, image_path, media_type="image"):
     return wid
 
 
-def test_startup_reapplies_the_last_static_wallpaper_over_we(tmp_path):
+def test_startup_takes_wallpaper_engine_off_our_static_picture(tmp_path):
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     image = tmp_path / "wall.jpg"
@@ -724,7 +594,9 @@ def test_startup_reapplies_the_last_static_wallpaper_over_we(tmp_path):
 
     assert service.ensure_visible() is True
     assert we.closed == 1
-    assert service.applier.applied[-1] == image
+    # The Windows wallpaper underneath is already ours; re-applying it would
+    # repaint the desktop, which is the flash at every boot.
+    assert service.applier.applied == []
 
 
 def test_startup_leaves_a_dynamic_wallpaper_alone(tmp_path):
@@ -778,54 +650,6 @@ def test_startup_failure_is_reported_not_raised(tmp_path):
     assert service.ensure_visible() is False
 
 
-def test_an_undo_cancels_a_pending_recheck(tmp_path):
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    old = tmp_path / "old.jpg"
-    old.write_bytes(b"x")
-    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    targets = []
-    service = ApplyService(
-        conn, _FakeApplier(wallpaper=str(old)), we=_FakeWe(),
-        recheck_delays=(5, 30), sleep=lambda s: None, spawn=targets.append,
-    )
-
-    assert service.apply(wid, tmp_path / "new.jpg") is True
-    assert service.undo_last() is True
-    applied_before = len(service.applier.applied)
-
-    targets[0]()
-
-    assert len(service.applier.applied) == applied_before
-
-
-def test_the_recheck_leaves_a_desktop_that_still_shows_our_image(tmp_path):
-    class _Aware(_FakeApplier):
-        def __init__(self, target):
-            super().__init__()
-            self.target = target
-
-        def current_wallpaper(self):
-            return str(self.target.with_suffix(".apply.jpg"))
-
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    target = tmp_path / "new.jpg"
-    applier = _Aware(target)
-    service = ApplyService(
-        conn, applier, we=_FakeWe(),
-        recheck_delays=(5, 30), sleep=lambda s: None, spawn=lambda t: t(),
-    )
-
-    assert service.apply(wid, target) is True
-    assert len(applier.applied) == 1
-
-
 def test_startup_does_not_restore_an_undone_wallpaper(tmp_path):
     conn = connect(tmp_path / "app.db")
     migrate(conn)
@@ -853,7 +677,7 @@ def test_startup_does_not_restore_an_undone_wallpaper(tmp_path):
     assert service.ensure_visible() is False
 
 
-def test_startup_applies_even_when_we_cannot_be_closed(tmp_path):
+def test_startup_leaves_it_to_the_guard_when_we_cannot_be_closed(tmp_path):
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     image = tmp_path / "wall.jpg"
@@ -863,8 +687,10 @@ def test_startup_applies_even_when_we_cannot_be_closed(tmp_path):
         conn, _FakeApplier(wallpaper=""), we=_FakeWe(close_ok=False)
     )
 
-    assert service.ensure_visible() is True
-    assert service.applier.applied[-1] == image
+    # A close that fails is retried by keep_visible; setting the picture again
+    # would only repaint it under a live wallpaper that still covers it.
+    assert service.ensure_visible() is False
+    assert service.applier.applied == []
 
 
 def test_a_successful_apply_records_the_applied_path(tmp_path):
@@ -877,7 +703,7 @@ def test_a_successful_apply_records_the_applied_path(tmp_path):
     assert row[0] == str(target)
 
 
-def test_startup_prefers_the_recorded_applied_path(tmp_path):
+def test_the_static_target_prefers_the_recorded_applied_path(tmp_path):
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     preview = tmp_path / "preview.jpg"
@@ -892,8 +718,7 @@ def test_startup_prefers_the_recorded_applied_path(tmp_path):
     conn.commit()
     service = ApplyService(conn, _FakeApplier(wallpaper=""))
 
-    assert service.ensure_visible() is True
-    assert service.applier.applied[-1] == full
+    assert service._static_target() == full
 
 
 class _BrokenWe:
@@ -921,52 +746,6 @@ def test_a_broken_we_config_does_not_block_a_static_apply(tmp_path):
 
     assert service.apply(wid, tmp_path / "new.jpg") is True
     assert conn.execute("select count(*) from change_log where success=1").fetchone()[0] == 1
-
-
-def test_an_undo_in_another_service_cancels_the_recheck(tmp_path):
-    conn_a = connect(tmp_path / "app.db")
-    migrate(conn_a)
-    conn_a.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn_a.commit()
-    wid = conn_a.execute("select id from wallpapers").fetchone()[0]
-    conn_b = connect(tmp_path / "app.db")
-    targets = []
-    service_a = ApplyService(
-        conn_a, _FakeApplier(wallpaper="C:/old.jpg"), we=_FakeWe(),
-        recheck_delays=(5, 30), sleep=lambda s: None, spawn=targets.append,
-    )
-    assert service_a.apply(wid, tmp_path / "new.jpg") is True
-    service_b = ApplyService(conn_b, _FakeApplier(wallpaper="C:/old.jpg"), we=_FakeWe())
-    service_b.undo_last()
-    applied_before = len(service_a.applier.applied)
-
-    targets[0]()
-
-    assert len(service_a.applier.applied) == applied_before
-
-
-def test_the_recheck_can_read_the_epoch_from_another_thread(tmp_path):
-    import threading
-
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    targets = []
-    service = ApplyService(
-        conn, _FakeApplier(), we=_ComeBackWe(),
-        recheck_delays=(5, 30), sleep=lambda s: None, spawn=targets.append,
-    )
-    assert service.apply(wid, tmp_path / "new.jpg") is True
-
-    worker = threading.Thread(target=targets[0])
-    worker.start()
-    worker.join(2)
-
-    # Two rechecks ran (and saw a live WE current), so the image was applied
-    # twice more; a thread-bound connection error would have stopped at one.
-    assert len(service.applier.applied) == 3
 
 
 def test_apply_refuses_an_image_below_the_screen_resolution(tmp_path):
@@ -1212,6 +991,48 @@ def test_keep_visible_leaves_our_playing_scene_alone(tmp_path):
 
     assert service.keep_visible() is False
     assert we.opened == []
+
+
+def test_keep_visible_does_not_reopen_a_project_the_engine_is_still_loading(tmp_path):
+    # WE's config already names our project while it loads it. A second
+    # openWallpaper restarts that load, which the user sees as another flash
+    # a few seconds after the wallpaper appeared. The engine is up; let it
+    # finish.
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    scene = tmp_path / "ours" / "scene.pkg"
+    scene.parent.mkdir()
+    scene.write_bytes(b"x")
+    wid = _logged_wallpaper(conn, scene, media_type="scene")
+    conn.execute("update wallpapers set file_url=? where id=?", (str(scene), wid))
+    conn.commit()
+    we = _FakeWe(current=str(scene))
+    we.rendering_now = False  # the project is still coming up
+    we.running = lambda: True
+    service = ApplyService(conn, _FakeApplier(), we=we)
+
+    assert service.keep_visible() is False
+    assert we.opened == []
+
+
+def test_keep_visible_starts_an_engine_that_is_not_running(tmp_path):
+    # The config still names our project after WE exits, but nothing is on
+    # screen; that one has to be brought back.
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    scene = tmp_path / "ours" / "scene.pkg"
+    scene.parent.mkdir()
+    scene.write_bytes(b"x")
+    wid = _logged_wallpaper(conn, scene, media_type="scene")
+    conn.execute("update wallpapers set file_url=? where id=?", (str(scene), wid))
+    conn.commit()
+    we = _FakeWe(current=str(scene))
+    we.rendering_now = False
+    we.running = lambda: False
+    service = ApplyService(conn, _FakeApplier(), we=we)
+
+    assert service.keep_visible() is True
+    assert len(we.opened) == 1
 
 
 def test_a_failed_reopen_is_retried_at_most_once_a_minute(tmp_path):

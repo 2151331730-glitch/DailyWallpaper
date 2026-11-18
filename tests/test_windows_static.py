@@ -185,6 +185,30 @@ def test_current_wallpaper_reads_the_desktop(tmp_path):
     assert applier.current_wallpaper() == spi.path
 
 
+def test_setting_the_wallpaper_repaints_the_desktop_once(monkeypatch):
+    # SPI_SETDESKWALLPAPER repaints on every call. The second, background
+    # call with SPIF_SENDCHANGE drew the same picture again a moment later,
+    # which is the flash the user saw on every change.
+    import dailywallpaper.apply.windows_static as ws
+
+    calls = []
+
+    class _User32:
+        def SystemParametersInfoW(self, *args):
+            calls.append(args)
+            return 1
+
+    class _Windll:
+        user32 = _User32()
+
+    monkeypatch.setattr(ws.ctypes, "windll", _Windll())
+
+    assert ws.Win32Spi().set_wallpaper(Path("C:/wall.jpg")) is True
+    assert calls == [
+        (ws.SPI_SETDESKWALLPAPER, 0, str(Path("C:/wall.jpg")), ws.SPIF_UPDATEINIFILE)
+    ]
+
+
 def test_apply_resolves_a_relative_image_path(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     img = Path("wall.jpg")

@@ -1,6 +1,8 @@
 # tests/test_current_wallpaper.py
 """The rating target must be the wallpaper actually on the desktop."""
 
+import pytest
+
 from dailywallpaper.apply.service import ApplyService
 from dailywallpaper.db import connect, migrate
 
@@ -14,11 +16,15 @@ class _Applier:
 
 
 class _We:
-    def __init__(self, path=""):
+    def __init__(self, path="", running=True):
         self.path = path
+        self._running = running
 
     def current(self):
         return self.path
+
+    def running(self):
+        return self._running
 
 
 def _db(tmp_path):
@@ -80,6 +86,32 @@ def test_wallpaper_engine_resolves_by_project_folder(tmp_path):
     service = ApplyService(conn, _Applier(), we=_We(str(folder / "live.mp4")))
 
     assert service.current_wallpaper_id() == wid
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_our_still_in_the_we_config_does_not_outvote_the_desktop(
+    tmp_path, running
+):
+    """The still WE is handed is written after the desktop was already set.
+
+    ``_we_show_still`` points WE's config at the still we applied, so the
+    config names our picture a beat late -- even with the engine up. Read it
+    as the current wallpaper and a rating lands on the previous one: the
+    "评分页面和桌面不一样" bug.
+    """
+    conn = _db(tmp_path)
+    shown = _wallpaper(conn, source="bing", source_id="new")
+    stale = _wallpaper(conn, source="bing", source_id="old")
+    (tmp_path / "wallpapers").mkdir()
+    stale_still = tmp_path / "wallpapers" / f"{stale}.apply.jpg"
+    stale_still.write_bytes(b"x")
+    service = ApplyService(
+        conn,
+        _Applier(str(tmp_path / "wallpapers" / f"{shown}.apply.jpg")),
+        we=_We(str(stale_still), running=running),
+    )
+
+    assert service.current_wallpaper_id() == shown
 
 
 def test_we_wins_over_a_stale_static_wallpaper(tmp_path):

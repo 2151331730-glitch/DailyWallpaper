@@ -51,7 +51,6 @@ def build_apply_service(cfg, conn):
         WindowsStaticApplier(background_type=Win32BackgroundType()),
         we=we_control,
         dynamic_applier=dynamic_applier,
-        recheck_delays=(5, 30),
         style=cfg.wallpaper.style,
         min_resolution=required_resolution(),
         monitor=cfg.wallpaper.monitor,

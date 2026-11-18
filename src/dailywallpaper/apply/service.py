@@ -6,7 +6,6 @@ import functools
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -112,7 +111,7 @@ class ApplyService:
     """
 
     def __init__(self, conn, applier, we=None, clock=None, dynamic_applier=None,
-                 recheck_delays=(), sleep=None, spawn=None, style="fill",
+                 sleep=None, spawn=None, style="fill",
                  min_resolution=None, we_rendering=None, monitor=0):
         self.conn = conn
         self.applier = applier
@@ -122,9 +121,6 @@ class ApplyService:
         # setting had no effect on a multi-monitor machine.
         self.monitor = int(monitor or 0)
         self.clock = clock
-        # Spec 9.1: at login WE may restore its own wallpaper and overwrite a
-        # static apply, so re-check a few seconds later and put it back.
-        self.recheck_delays = tuple(recheck_delays)
         self.sleep = sleep or time.sleep
         self.spawn = spawn or _spawn_daemon
         self.style = style
@@ -160,10 +156,8 @@ class ApplyService:
         # Decoding a 4K image costs ~0.1 s and never changes for one file;
         # the next pick is pre-warmed so a click stays instant.
         self._inspections: dict[tuple[str, float], bool] = {}
-        # The recheck runs on another thread; sqlite connections are
-        # thread-bound, so it opens its own to read the epoch.
+        # Where the blackout picture lives next to the database.
         self._db_path = self._database_path()
-
     def _default_we_rendering(self) -> bool:
         probe = getattr(self.we, "rendering", None)
         if probe is not None:
@@ -307,19 +301,21 @@ class ApplyService:
         A rating must target the wallpaper the user can actually see. The
         last decision is not enough: the user may switch wallpapers inside
         Wallpaper Engine, and an apply can be followed by WE taking over.
+
+        WE's config records what we last fed the engine, not what is on the
+        desktop, so it tells the truth only while the engine is up *and*
+        holding a live wallpaper. It says nothing after the engine exits, and
+        a still copy is our own event record: ``_we_show_still`` writes it
+        after the desktop was already set, so it names the picture before the
+        current one. In both cases the desktop itself is the evidence.
         """
         current = self._we_current()
+        if _still_copy(current) or not self._we_engine_running():
+            current = ""
         if current:
             untouched = self._we_untouched_by_the_latest_apply(current)
             if untouched is not None:
                 return untouched
-            if _still_copy(current):
-                # WE is holding the picture we applied (``_we_show_still``),
-                # and the file name says which one; asking WE's project folders
-                # would match every row that lives in ``wallpapers``.
-                still = self._match_static(current)
-                if still is not None:
-                    return still
             return self._match_we(current)
         try:
             static = getattr(self.applier, "current_wallpaper", lambda: "")()
@@ -452,36 +448,6 @@ class ApplyService:
             return str(row[2]) if row is not None and row[2] else ""
         except Exception:
             return ""
-
-    def _epoch(self) -> int:
-        """Read the shared epoch from a short-lived connection.
-
-        The recheck thread must not reuse the connection the worker created.
-        """
-        if not self._db_path:
-            return 0
-        try:
-            conn = sqlite3.connect(self._db_path, timeout=5)
-            try:
-                row = conn.execute(
-                    "select value from state where key='apply_epoch'"
-                ).fetchone()
-            finally:
-                conn.close()
-            return int(row[0]) if row is not None and str(row[0]).isdigit() else 0
-        except Exception:
-            return 0
-
-    def _bump_epoch(self) -> int:
-        """Invalidate pending rechecks; shared through the DB so the UI's
-        ApplyService and the worker's agree."""
-        epoch = self._epoch() + 1
-        self.conn.execute(
-            "insert or replace into state(key,value) values('apply_epoch',?)",
-            (str(epoch),),
-        )
-        self.conn.commit()
-        return epoch
 
     def _applier_for(self, wallpaper_id: int):
         if self.dynamic_applier is None:
@@ -622,9 +588,6 @@ class ApplyService:
             (str(image_path),),
         )
         self.conn.commit()
-        if method == "static" and self.we is not None and self.recheck_delays:
-            epoch = self._bump_epoch()
-            self.spawn(lambda: self._recheck_static(chosen, image_path, epoch))
         # A click that felt slow needs to say where the seconds went.
         logger.info(
             f"apply {wallpaper_id} [{method}] took "
@@ -771,34 +734,6 @@ class ApplyService:
         )
         return False
 
-    def _recheck_static(self, applier, image_path: Path, epoch: int) -> None:
-        """Put the static wallpaper back if WE took the desktop over."""
-        elapsed = 0
-        for delay in self.recheck_delays:
-            if epoch != self._epoch():
-                return
-            try:
-                self.sleep(delay - elapsed)
-                elapsed = delay
-                if epoch != self._epoch():
-                    return
-                # The Windows wallpaper keeps naming our image even while WE
-                # draws over it, so "the desktop still shows our image" says
-                # nothing about a takeover -- ask WE itself instead. The old
-                # check compared the two and always matched, which made this
-                # recheck a no-op in production.
-                if not self._we_current() or not self.we_rendering():
-                    continue
-                if not self._we_close():
-                    logger.warning("post-apply recheck: WE did not close")
-                    continue
-                result = applier.apply(image_path)
-                if not result.ok:
-                    logger.warning(f"post-apply recheck: {result.error}")
-            except Exception as exc:
-                # A recheck runs off the main path; one failure must not escape.
-                logger.warning(f"post-apply recheck failed: {exc}")
-
     def _last_change(self):
         """The newest successful change, unless the user undid it."""
         row = self.conn.execute(
@@ -922,12 +857,19 @@ class ApplyService:
                 ours = Path(current).parent.resolve() == target_folder
             except OSError:
                 ours = False
-            if ours and self.we_rendering():
-                # WE may have restarted since the last apply and forgotten
-                # the mute; re-assert it while the switch is off.
-                self._dynamic_failures = 0
-                self._ensure_sound_policy()
-                return False
+            if ours:
+                # WE's config is its memory of what to play. Once it names our
+                # project, the engine either has it on screen or is still
+                # loading it; a second openWallpaper restarts that load and
+                # flashes the desktop -- which is what the guard did ten
+                # seconds after every dynamic apply. Waiting for the engine to
+                # finish is the whole point of the pre-point in WeApplier.
+                if self.we_rendering():
+                    self._dynamic_failures = 0
+                    self._ensure_sound_policy()
+                    return False
+                if self._we_engine_running():
+                    return False
         if now - self._last_dynamic_attempt < DYNAMIC_RETRY_SECONDS:
             return False
         if self._dynamic_failures >= DYNAMIC_REOPEN_LIMIT:
@@ -969,10 +911,10 @@ class ApplyService:
         """Undo a Wallpaper Engine takeover of the desktop while the app runs.
 
         Wallpaper Engine restores its own live wallpaper whenever it likes
-        (service restart, monitor wake); the recheck after an apply only
-        watches 30 seconds, which is how a wallpaper the user rated 1 came
-        back minutes later. The worker's guard thread calls this every few
-        seconds, including while a long prepare is running.
+        (service restart, monitor wake). The worker's guard thread calls this
+        every ten seconds, including while a long prepare is running; that is
+        the only thing watching the desktop, so a wallpaper the user rated 1
+        cannot come back unnoticed.
 
         It defends against *Wallpaper Engine*, not against the user. Someone
         who opens the wallpaper folder from the tray and picks a picture by
@@ -1060,11 +1002,14 @@ class ApplyService:
 
     @_serialised
     def ensure_visible(self) -> bool:
-        """Re-assert the last successful wallpaper after a login (spec 9.1).
+        """Take Wallpaper Engine off the desktop after a login (spec 9.1).
 
         WE starts with Windows and may restore its own live wallpaper over a
-        static one. Re-applying the recorded image is not a new change: it
-        writes no change_log row and does not touch the daily limit.
+        static one. Closing the engine is all that is needed: WE draws over
+        the Windows wallpaper rather than replacing it, so the picture
+        underneath is still the one applied last time. It used to re-apply
+        that picture too, which repainted the desktop at every login -- one
+        of the flashes after boot.
 
         A picture the user chose by hand is left alone, for the same reason
         ``keep_visible`` leaves it alone: rebooting must not undo a decision
@@ -1092,26 +1037,14 @@ class ApplyService:
             return False
         try:
             if self.we is not None and self.we_rendering():
-                if not self._we_show_still(path):
-                    # WE is not running yet (the control channel is dead);
-                    # at login that is normal, so put the wallpaper back anyway.
-                    logger.warning("startup: WE did not close; applying anyway")
-            result = self.applier.apply(path, style=self.style)
-            if not result.ok:
-                logger.warning(f"startup re-apply failed: {result.error}")
-            elif self.we is not None and self.recheck_delays:
-                epoch = self._bump_epoch()
-                self.spawn(
-                    lambda: self._recheck_static(self.applier, path, epoch)
-                )
-            return bool(result.ok)
+                return self._we_show_still(path)
+            return False
         except Exception as exc:
-            logger.warning(f"startup re-apply failed: {exc}")
+            logger.warning(f"startup: {exc}")
             return False
 
     @_serialised
     def undo_last(self) -> bool:
-        self._bump_epoch()  # a pending recheck must not restore what we undo
         row = self.conn.execute(
             "SELECT * FROM change_log WHERE success=1 ORDER BY id DESC LIMIT 1"
         ).fetchone()

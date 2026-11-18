@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import threading
 import winreg
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +12,6 @@ from PIL import Image
 SPI_SETDESKWALLPAPER = 20
 SPI_GETDESKWALLPAPER = 0x0073
 SPIF_UPDATEINIFILE = 0x01
-SPIF_SENDCHANGE = 0x02
 STYLE_MAP = {"center": "0", "stretch": "2", "fit": "6", "fill": "10"}
 
 class RegistryLike(Protocol):
@@ -67,32 +65,20 @@ class Win32Registry:
 
 class Win32Spi:
     def set_wallpaper(self, path: Path) -> bool:
-        """Set the wallpaper without the one-second wait SENDCHANGE costs.
+        """Set the wallpaper with one SPI call.
 
-        SPIF_UPDATEINIFILE alone both persists the path and repaints the
-        desktop (Explorer watches the setting); adding SPIF_SENDCHANGE makes
-        the call wait for Explorer to finish, which measured ~1.0 s per click.
-        The broadcast is still sent, but from a background thread, as a
-        fallback for shells that need it.
+        SPIF_UPDATEINIFILE both persists the path and repaints the desktop
+        (Explorer watches the setting). A second call carrying SPIF_SENDCHANGE
+        used to follow on a background thread "for shells that need it", but
+        SPI_SETDESKWALLPAPER repaints on every call: the wallpaper was drawn
+        once, then drawn again a moment later, and the user saw that as a
+        second flash on every change. SPIF_SENDCHANGE only adds a wait for
+        Explorer to acknowledge, so dropping the second call loses nothing.
         """
-        text = str(path)
-        ok = bool(ctypes.windll.user32.SystemParametersInfoW(
-            SPI_SETDESKWALLPAPER, 0, text, SPIF_UPDATEINIFILE,
+        return bool(ctypes.windll.user32.SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER, 0, str(path), SPIF_UPDATEINIFILE,
         ))
-        if ok:
-            threading.Thread(
-                target=self._broadcast, args=(text,), daemon=True
-            ).start()
-        return ok
 
-    @staticmethod
-    def _broadcast(text: str) -> None:
-        try:
-            ctypes.windll.user32.SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER, 0, text, SPIF_SENDCHANGE,
-            )
-        except (AttributeError, OSError):
-            pass
     def get_wallpaper(self) -> str:
         buf = ctypes.create_unicode_buffer(260)
         ok = ctypes.windll.user32.SystemParametersInfoW(
@@ -182,7 +168,7 @@ class WindowsStaticApplier:
         )
 
     def current_wallpaper(self) -> str:
-        """What the desktop actually shows; the recheck compares against it."""
+        """What Windows currently names as the desktop picture."""
         return self.spi.get_wallpaper()
 
     def apply(self, image: Path, style: str = "fill") -> ApplyResult:
