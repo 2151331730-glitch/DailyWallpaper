@@ -6,7 +6,7 @@
 ; Build: "C:\Users\win11\AppData\Local\Programs\Inno Setup 6\ISCC.exe" installer.iss
 
 #define MyAppName "Mural 每日壁纸"
-#define MyAppVersion "1.2.2"
+#define MyAppVersion "1.2.3"
 #define MyAppPublisher "郭欣哈"
 #define MyAppExeName "Mural.exe"
 ; A trial build can package a payload frozen elsewhere without touching the
@@ -358,10 +358,12 @@ begin
   KeyNote.Top := Top;
   KeyNote.Width := SteamPage.SurfaceWidth;
   KeyNote.Height := ScaleY(64);
+  { Three short lines: at 100% scaling the surface is ~500 px wide, and a
+    longer sentence wrapped with a lone closing bracket on its own line. }
   KeyNote.Caption :=
-    '申请页的「域名」填 localhost。key 只存进 Windows 凭据管理器；已保存过的留空即不改动，' +
-    '以后也能在「设置」里更换。' + #13#10 +
-    '只用已订阅的壁纸用不到它；线上创意工坊另需 SteamCMD（见 docs\STEAM_SETUP.md）。';
+    '申请页的「域名」填 localhost。key 只存进 Windows 凭据管理器。' + #13#10 +
+    '已保存过的 key 留空即不改动，以后也能在「设置」里更换。' + #13#10 +
+    '只用已订阅的壁纸用不到它；线上创意工坊另需 SteamCMD。';
 
   RefreshSteamStatus();
 end;
