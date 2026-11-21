@@ -90,6 +90,20 @@ class MaterializeMixin:
         )
         self.conn.commit()
 
+    def _forget_taste_rejections(self) -> None:
+        """Drop the "formulaic"-only verdicts when the user's intents change.
+
+        "Template" is a judgement of taste, and a search overrides it for its
+        subject; a verdict written before the intent existed would otherwise
+        keep exactly those pictures out for thirty days (two of 2026-10-29's
+        Ronaldo images). Re-judging costs nothing -- the analyses are cached --
+        and a picture that is not a hit is simply turned down again.
+        """
+        self.conn.execute(
+            "delete from rejections where reason=?",
+            (f"{GATE_PREFIX}{PROMPT_VERSION}: formulaic",),
+        )
+
     def _note_unreachable(self, host: str, exc: BaseException) -> bool:
         """Cool a host down when the network, not the picture, failed.
 

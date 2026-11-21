@@ -92,6 +92,26 @@ class FetchMixin:
             logger.info(f"search intents: {len(found)} candidate(s) fetched")
         return found
 
+    def _searched_first(self) -> tuple[str, list]:
+        """An ``order by`` prefix that puts what an active search asked for first.
+
+        Both disk windows are the newest N rows, and a searched-for picture
+        is old news a day later: the Ronaldo images found on 2026-10-29 were
+        thousands of rows down by November and only ever came back on a day
+        the search itself got through. Rows tagged by a search, or titled
+        with the query, lead the window instead.
+        """
+        from dailywallpaper.recommend.intents import search_terms
+
+        clauses: list[str] = []
+        params: list[str] = []
+        for term in search_terms(self.conn):
+            clauses.append("(title like ? or tags_json like ?)")
+            params.extend([f"%{term}%", f'%"search:{term}"%'])
+        if not clauses:
+            return "", []
+        return "(" + " or ".join(clauses) + ") desc, ", params
+
     def _cached_steam_candidates(self, limit: int) -> list[Candidate]:
         """Rebuild candidates for workshop items already on disk.
 
@@ -106,14 +126,15 @@ class FetchMixin:
         with a local preview -- upserting would write the cache path over the
         remote URL the row came from.
         """
+        searched, searched_params = self._searched_first()
         rows = self.conn.execute(
-            """
+            f"""
             select id, source, source_id, title, page_url, file_url, preview_url,
                    media_type, width, height, file_size, tags_json, raw_json
             from wallpapers where source='steam_workshop'
-            order by id desc limit ?
+            order by {searched}id desc limit ?
             """,
-            (max(0, int(limit)),),
+            (*searched_params, max(0, int(limit))),
         ).fetchall()
         previews = Path(self.cfg.app.data_dir) / "cache" / "preview"
         candidates = []
@@ -193,6 +214,8 @@ class FetchMixin:
         # the newest 60 and the rebuild handed back the same rejected rows
         # until ``repeat_pick`` answered from the archive.
         params.extend([rejection_cutoff(), f"{GATE_PREFIX}%", f"{GATE_PREFIX}{PROMPT_VERSION}:%"])
+        searched, searched_params = self._searched_first()
+        params.extend(searched_params)
         params.append(int(limit))
         rows = self.conn.execute(
             f"select id, source, source_id, title, page_url, file_url, media_type,"
@@ -204,7 +227,7 @@ class FetchMixin:
             f" and not exists (select 1 from rejections r"
             f"   where r.wallpaper_id = w.id and r.created_at > ?"
             f"   and (r.reason not like ? or r.reason like ?))"
-            f" order by id desc limit ?",
+            f" order by {searched}id desc limit ?",
             (*params,),
         ).fetchall()
         data_dir = Path(self.cfg.app.data_dir) / "wallpapers"

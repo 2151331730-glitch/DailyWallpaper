@@ -323,6 +323,7 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             self._state_clear(key)
         self._supersede_prepared()
         self._state_clear(PREPARED_KEY)
+        self._forget_taste_rejections()
         self.conn.commit()
 
     def _host_failed(self, host: str) -> bool:

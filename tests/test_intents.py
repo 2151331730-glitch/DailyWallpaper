@@ -92,6 +92,15 @@ def test_a_changed_intent_reopens_today_and_drops_the_parked_pick(tmp_path):
         (PREPARED_KEY, json.dumps({"wallpaper_id": 1, "decision_id": decision_id})),
     ):
         conn.execute("insert into state(key,value) values(?,?)", (key, value))
+    # A taste verdict ("formulaic") gives way to a search; a quality one stays.
+    from dailywallpaper.analysis.prompts import PROMPT_VERSION
+
+    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','2','x')")
+    for wid, reason in ((1, "formulaic"), (2, "quality, formulaic")):
+        conn.execute(
+            "insert into rejections(wallpaper_id,reason,created_at) values(?,?,'x')",
+            (wid, f"gate@{PROMPT_VERSION}: {reason}"),
+        )
     conn.commit()
     pipeline = RealPipeline(
         SimpleNamespace(app=SimpleNamespace()), conn, None, [], None, None
@@ -108,6 +117,7 @@ def test_a_changed_intent_reopens_today_and_drops_the_parked_pick(tmp_path):
     assert conn.execute(
         "select status from decisions where id=?", (decision_id,)
     ).fetchone()[0] == "superseded"
+    assert [row[0] for row in conn.execute("select wallpaper_id from rejections")] == [2]
 
 
 def test_preference_terms_split_by_polarity(tmp_path):

@@ -756,6 +756,40 @@ def test_a_click_takes_another_model_s_verdict_rather_than_the_archive(tmp_path)
     assert provider.calls == 0
 
 
+def test_a_searched_for_picture_on_disk_leads_the_rebuild(tmp_path):
+    """The window is the newest N rows; 2026-10-29's Ronaldo images were
+    thousands of rows down a week later and only came back on a day the
+    search itself got through."""
+    from dailywallpaper.recommend import intents
+
+    cfg = _config(tmp_path)
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    old_hit = _local_row(cfg, conn, 0)
+    conn.execute(
+        "update wallpapers set tags_json='[\"people\", \"search:cristiano ronaldo\"]'"
+        " where id=?",
+        (old_hit,),
+    )
+    for index in range(1, 6):
+        _local_row(cfg, conn, index)
+    intents.store(
+        conn,
+        {"kind": "search", "polarity": 1, "tags": [], "query_zh": "c罗",
+         "query_en": "Cristiano Ronaldo", "confidence": 0.9},
+        None, "想看c罗",
+    )
+    conn.commit()
+    pipeline = _local_pipeline(cfg, conn)
+
+    window = pipeline._cached_local_candidates({"image"}, 2)
+    assert window[0].known_id == old_hit
+
+    assert pipeline.prepare_local(Clock(datetime(2026, 11, 21, 13, 0)).now())
+    assert pipeline.shortlist[0].wallpaper_id == old_hit
+    assert pipeline.shortlist[0].search_hit is True
+
+
 def test_the_disk_rebuild_never_waits_on_the_weather(tmp_path):
     """2026-11-18 16:58: a 37 s rebuild, 30 s of it a weather timeout."""
     cfg = _config(tmp_path)
