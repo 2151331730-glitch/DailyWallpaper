@@ -195,6 +195,22 @@ class ApplyService:
             logger.warning(f"WE state unavailable: {exc}")
             return ""
 
+    def _we_selection(self) -> str:
+        """The live wallpaper WE holds right now, or '' when there is none.
+
+        WE's config outlives the engine: once WE exits it keeps naming the
+        last thing it played, weeks ago if need be, and after
+        ``_we_show_still`` it names our own picture. Neither is a wallpaper
+        the desktop is showing. Recording that stale name as "what this change
+        replaced" made every undo reopen it -- on this machine a scene from
+        2026-11-10, booting Wallpaper Engine from the UI thread (two 15 s
+        timeouts on 2026-11-19) instead of putting the previous picture back.
+        """
+        current = self._we_current()
+        if not current or _still_copy(current) or not self._we_engine_running():
+            return ""
+        return current
+
     def _we_close(self) -> bool:
         try:
             return bool(self.we and self.we.close())
@@ -309,9 +325,7 @@ class ApplyService:
         after the desktop was already set, so it names the picture before the
         current one. In both cases the desktop itself is the evidence.
         """
-        current = self._we_current()
-        if _still_copy(current) or not self._we_engine_running():
-            current = ""
+        current = self._we_selection()
         if current:
             untouched = self._we_untouched_by_the_latest_apply(current)
             if untouched is not None:
@@ -475,8 +489,12 @@ class ApplyService:
         if not self._inspection_passes(Path(image_path)):
             return False
         chosen, method = self._applier_for(wallpaper_id)
-        state = chosen.snapshot()
-        we_before = self._we_current()
+        # What undo puts back: the Windows picture, whatever kind of change
+        # this is, plus the live wallpaper only if WE was really holding one.
+        # The live applier's snapshot is WE's config file, which after a
+        # cold start is a project nobody was looking at.
+        state = self.applier.snapshot()
+        we_before = self._we_selection()
         # A WE apply switches the project itself; a static one has to release
         # the live wallpaper -- but only *after* the new picture is in place.
         # Closing first showed the old Windows wallpaper in the gap between
@@ -566,14 +584,8 @@ class ApplyService:
             (
                 self._change_date(),
                 wallpaper_id,
-                getattr(state, "wallpaper", "") or getattr(state, "file", ""),
-                # Our own still picture is not a WE selection the user made:
-                # recording it would make "undo" reopen it inside WE instead
-                # of putting the desktop back the way it was.
-                json.dumps(
-                    {"file": "" if _still_copy(we_before) else we_before},
-                    ensure_ascii=False,
-                ),
+                getattr(state, "wallpaper", "") or "",
+                json.dumps({"file": we_before}, ensure_ascii=False),
                 "manual" if trigger == "manual" else method,
                 now_iso(),
                 getattr(state, "style", "") or "",
@@ -1048,7 +1060,7 @@ class ApplyService:
         row = self.conn.execute(
             "SELECT * FROM change_log WHERE success=1 ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        if not row or not row["previous_wallpaper"]:
+        if not row:
             return False
 
         previous_we = ""
@@ -1057,13 +1069,18 @@ class ApplyService:
         except (ValueError, TypeError, AttributeError):
             previous_we = ""
 
-        if self.we and previous_we:
-            if not self.we.open(Path(previous_we)):
+        # Only a running engine gets the live wallpaper back. ``-control``
+        # against a stopped one boots the whole app from the UI thread, and
+        # rows written before 2026-11-21 name whatever WE's config held even
+        # when the engine was not running -- the picture is the right answer.
+        if previous_we and self.we is not None and self._we_engine_running():
+            prepared = self._we_prepared(Path(previous_we))
+            if prepared is None or not self._we_open(prepared):
                 return False
             self._mark_undo()
             return True
 
-        if not Path(row["previous_wallpaper"]).exists():
+        if not row["previous_wallpaper"] or not Path(row["previous_wallpaper"]).exists():
             return False
 
         current = self.applier.snapshot()
@@ -1082,6 +1099,10 @@ class ApplyService:
         background = getattr(self.applier, "background_type", None)
         if previous_mode not in (None, 0) and background is not None:
             background.set(int(previous_mode))
+        if self.we is not None and self.we_rendering():
+            # Undoing a live wallpaper: WE draws over the picture just put
+            # back, so take it off the desktop the way a static apply does.
+            self._we_show_still(Path(row["previous_wallpaper"]))
         self._mark_undo()
         return True
 

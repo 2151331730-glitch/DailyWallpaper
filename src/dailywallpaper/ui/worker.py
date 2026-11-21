@@ -65,12 +65,9 @@ class Worker:
         # A settings save lands here and is applied at the next tick, on the
         # thread that owns the machine.
         self._pending_config = None
-        # Removing an intent invalidates the prepared shortlist; also applied
-        # at the next tick so the list is never mutated from the UI thread.
-        self._pending_reset = False
-        # Any work in flight (a tick or the warm-up prepare). The tray reads
-        # this so a two-minute change does not look like a dead grey icon.
-        self._working = threading.Event()
+        # Set by a tick that found the intents changed (``pool_dirty``): the
+        # day's pass has to run again before the next wallpaper is parked.
+        self._pool_reset = False
         # The action of the last finished tick, '' until the first one.
         self.last_action = ""
         # (action, reason, manual) plus a counter the shell uses to announce
@@ -123,44 +120,52 @@ class Worker:
             )
         self._maybe_cleanup()
         self._ensure_visible()
-        self._working.set()
-        try:
-            # The launch tick may apply a wallpaper that was pre-picked and
-            # downloaded during the previous session, which is what makes a
-            # boot show a new image immediately.
-            self._tick_once(startup=True)
-            # Only the boot pass goes to the network: it is the day's one
-            # fetch, and the click that arrives meanwhile is not waiting on it.
-            self._warm_shortlist(network=True)
-        finally:
-            self._working.clear()
+        # The launch tick may apply a wallpaper that was pre-picked and
+        # downloaded during the previous session, which is what makes a boot
+        # show a new image immediately.
+        self._tick_once(startup=True)
+        # Only the boot pass goes to the network: it is the day's one fetch,
+        # and a click that arrives meanwhile cuts it short.
+        self._warm_shortlist(network=True)
         while True:
             manual = self._wait_for_work()
             if manual is None:  # stopped
                 return
-            self._working.set()
             try:
                 self._tick_once(manual=manual)
-                if self.last_action == "applied":
-                    # The change usually consumed the parked wallpaper. Park
-                    # the next one now: skipping this while the queue was
-                    # still long left ``next_wallpaper`` empty, so every later
-                    # click downloaded on the spot (~10 s) and the next boot
-                    # waited out the whole two-minute network pass before the
-                    # desktop changed. ``_warm_shortlist`` only rebuilds from
-                    # disk when the queue is empty, so a long queue costs just
-                    # the one download for the parked file.
-                    self._warm_shortlist()
             finally:
-                self._working.clear()
-                with self._lock:
-                    self._manual_busy = False
+                if manual:
+                    # The click has its answer; parking the next wallpaper
+                    # below is background work and must not hold the button.
+                    with self._lock:
+                        self._manual_busy = False
+            if self._pool_reset:
+                # The intents changed: today's pass runs again with them (a
+                # new search is fetched now, not tomorrow) and parks its pick
+                # in place of the one chosen under the old intents.
+                self._pool_reset = False
+                self._warm_shortlist(network=True)
+            elif self.last_action == "applied":
+                # The change usually consumed the parked wallpaper. Park the
+                # next one now: skipping this while the queue was still long
+                # left ``next_wallpaper`` empty, so every later click
+                # downloaded on the spot (~10 s) and the next boot waited out
+                # the whole two-minute network pass before the desktop
+                # changed. ``_warm_shortlist`` only rebuilds from disk when the
+                # queue is empty, so a long queue costs just the one download.
+                self._warm_shortlist()
 
     def busy(self) -> bool:
-        """True while a tick, a manual change or the warm-up is running."""
+        """True while a click is being answered.
+
+        Only a click. The boot's network pass and its half-hourly retries run
+        for one to two and a half minutes (148 s on 2026-11-19), and counting
+        them greyed the window's "换一张" out as "正在更换…" and turned the
+        tray blue while nothing was being changed -- although a click is
+        exactly what cuts such a pass short.
+        """
         with self._lock:
-            manual_busy = self._manual_busy
-        return manual_busy or self._working.is_set()
+            return self._manual_busy
 
     def _wait_for_work(self) -> bool | None:
         """Sleep until the interval elapses or a manual change arrives.
@@ -340,14 +345,14 @@ class Worker:
         with self._lock:
             self._pending_config = cfg
 
-    def reset_shortlist(self) -> None:
-        """Ask the tick thread to rebuild the pool (an intent was removed)."""
-        with self._lock:
-            self._pending_reset = True
+    def _apply_pending_config(self) -> bool:
+        """Take in a saved config and an intent change, on this thread.
 
-    def _apply_pending_config(self) -> None:
+        Returns True when the intents changed (``pool_dirty``, written by
+        whoever added or removed one) and the pool was thrown away.
+        """
         if self._machine is None:
-            return
+            return False
         pending = self._pending_config
         if pending is not None:
             self._pending_config = None
@@ -356,24 +361,19 @@ class Worker:
             apply_config = getattr(pipeline, "apply_config", None)
             if apply_config is not None:
                 apply_config(pending)
-        dirty = False
-        if self._pending_reset:
-            self._pending_reset = False
-            dirty = True
         conn = getattr(self._machine, "conn", None)
-        if conn is not None:
-            row = conn.execute(
-                "select 1 from state where key='pool_dirty'"
-            ).fetchone()
-            if row is not None:
-                conn.execute("delete from state where key='pool_dirty'")
-                conn.commit()
-                dirty = True
-        if dirty:
-            pipeline = getattr(self._machine, "pipeline", None)
-            if pipeline is not None:
-                pipeline.shortlist = []
-                pipeline._prepared_on = None
+        if conn is None:
+            return False
+        row = conn.execute("select 1 from state where key='pool_dirty'").fetchone()
+        if row is None:
+            return False
+        conn.execute("delete from state where key='pool_dirty'")
+        conn.commit()
+        invalidate = getattr(getattr(self._machine, "pipeline", None), "invalidate", None)
+        clock = getattr(self._machine, "clock", None)
+        if invalidate is not None and clock is not None:
+            invalidate(clock.now())
+        return True
 
     def _tick_once(self, manual: bool = False, startup: bool = False) -> None:
         # The tick can spend minutes screening pictures; let the desktop stay
@@ -409,7 +409,8 @@ class Worker:
             # A failure while applying a pending config or rebuilding the pool
             # must not leave the thread at low priority.
             try:
-                self._apply_pending_config()
+                if self._apply_pending_config():
+                    self._pool_reset = True
             except Exception as exc:
                 logger.warning(f"pending config not applied: {exc}")
             try:

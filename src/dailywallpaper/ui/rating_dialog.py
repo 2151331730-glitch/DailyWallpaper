@@ -53,9 +53,12 @@ class _IntentWorker(QObject):
 def _describe(intent: dict) -> str:
     if intent.get("kind") == "search":
         query = intent.get("query_zh") or intent.get("query_en") or ""
+        # A click never waits on the network, so the search runs in the
+        # background; promising "点换一张立即应用" sent the user through six
+        # clicks of old stock on 2026-10-28.
         return (
             f"已识别为搜索：想看「{query}」\n"
-            "点「换一张」立即应用；不点则明天自动换图时生效"
+            "后台马上去搜，一两分钟后搜到的图会排进「换一张」的候选"
         )
     tags = intent.get("tags") or []
     if not tags:

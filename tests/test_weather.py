@@ -116,6 +116,28 @@ def test_cached_weather_reuses_a_recent_reading(tmp_path):
     assert second.code == 3
 
 
+def test_cached_weather_without_fetch_answers_from_the_cache_only(tmp_path):
+    conn = connect(tmp_path / "app.db"); migrate(conn)
+
+    class Boom:
+        def get(self, *args, **kwargs):
+            raise AssertionError("fetch=False must not go online")
+
+    assert cached_weather(Boom(), conn, 39.9, 116.4, 60, fetch=False) is None
+
+    first = cached_weather(FakeSession(_current_payload()), conn, 39.9, 116.4, 60)
+    again = cached_weather(
+        Boom(), conn, 39.9, 116.4, 60,
+        now=first.fetched_at + timedelta(minutes=30), fetch=False,
+    )
+    assert again.code == 3
+    stale = cached_weather(
+        Boom(), conn, 39.9, 116.4, 60,
+        now=first.fetched_at + timedelta(minutes=120), fetch=False,
+    )
+    assert stale is None
+
+
 def test_cached_weather_refetches_after_the_window(tmp_path):
     conn = connect(tmp_path / "app.db"); migrate(conn)
     first = cached_weather(FakeSession(_current_payload()), conn, 39.9, 116.4, 60)

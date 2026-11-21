@@ -56,6 +56,60 @@ def test_store_list_and_remove(tmp_path):
     assert intents.list_intents(conn) == []
 
 
+def test_adding_or_removing_an_intent_marks_the_pool_stale(tmp_path):
+    conn = _db(tmp_path)
+    intent_id = intents.store(conn, _search_intent(), None, "想看C罗")
+    assert conn.execute("select 1 from state where key='pool_dirty'").fetchone()
+    conn.execute("delete from state where key='pool_dirty'")
+    conn.commit()
+
+    intents.remove_intent(conn, intent_id)
+
+    assert conn.execute("select 1 from state where key='pool_dirty'").fetchone()
+
+
+def test_a_changed_intent_reopens_today_and_drops_the_parked_pick(tmp_path):
+    """2026-10-28 17:41 "想看c罗": six clicks of local stock, searched at midnight.
+
+    The day was marked prepared and a pick was parked, both under the old
+    intents; only the in-memory shortlist used to be cleared.
+    """
+    import json
+
+    from dailywallpaper.state.machine import PREPARED_KEY
+
+    conn = _db(tmp_path)
+    conn.execute("insert into wallpapers(source,source_id,created_at) values('t','1','x')")
+    conn.execute(
+        "insert into decisions(decision_date,wallpaper_id,explore_score,"
+        "personalize_score,final_score,reason,status,created_at)"
+        " values('2026-10-28',1,0,0,0,'','shortlisted','x')"
+    )
+    decision_id = conn.execute("select max(id) from decisions").fetchone()[0]
+    for key, value in (
+        ("prepared_2026-10-28", "1"),
+        ("prepare_retry_at_2026-10-28", "0"),
+        (PREPARED_KEY, json.dumps({"wallpaper_id": 1, "decision_id": decision_id})),
+    ):
+        conn.execute("insert into state(key,value) values(?,?)", (key, value))
+    conn.commit()
+    pipeline = RealPipeline(
+        SimpleNamespace(app=SimpleNamespace()), conn, None, [], None, None
+    )
+    pipeline.shortlist = ["stale"]
+    pipeline._prepared_on = "prepared_2026-10-28"
+
+    pipeline.invalidate(datetime(2026, 10, 28, 17, 41))
+
+    assert pipeline.shortlist == []
+    assert pipeline._prepared_on is None
+    keys = {row[0] for row in conn.execute("select key from state")}
+    assert not keys & {"prepared_2026-10-28", "prepare_retry_at_2026-10-28", PREPARED_KEY}
+    assert conn.execute(
+        "select status from decisions where id=?", (decision_id,)
+    ).fetchone()[0] == "superseded"
+
+
 def test_preference_terms_split_by_polarity(tmp_path):
     conn = _db(tmp_path)
     intents.store(

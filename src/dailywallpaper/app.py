@@ -53,7 +53,7 @@ from dailywallpaper.constants import (
 )
 from dailywallpaper.sources.wallhaven import WallhavenSource
 from dailywallpaper.sources.workshop import WorkshopSource
-from dailywallpaper.state.machine import DailyStateMachine, SystemClock
+from dailywallpaper.state.machine import PREPARED_KEY, DailyStateMachine, SystemClock
 
 ERROR_ALREADY_EXISTS = 183
 DEFAULT_INTERVAL_SECONDS = 60
@@ -261,7 +261,7 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
                     seen.add(key)
         pool.extend(self._cached_local_candidates({"image"}, LOCAL_POOL_LIMIT))
         counters = {"downloads": 0, "analyses": 0}
-        self._rank_pool(pool, now, counters, allow_review=False)
+        self._rank_pool(pool, now, counters, allow_review=False, network=False)
         if not self.shortlist:
             # Nothing left that the current model scored. An older model's
             # verdict on the current rubric is a worse ranking but a much
@@ -270,7 +270,9 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
                 {"image"}, LOCAL_POOL_LIMIT, any_model=True
             )
             if stale:
-                self._rank_pool(stale, now, counters, allow_review=False)
+                self._rank_pool(
+                    stale, now, counters, allow_review=False, network=False
+                )
         self.conn.commit()
         logger.info(
             f"local pool: {len(pool)} candidate(s), {len(self.shortlist)}"
@@ -298,6 +300,30 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             for source in self.sources
             if enabled.get(type(source).__name__, True)
         ]
+
+    def invalidate(self, now) -> None:
+        """Forget today's pool: the user's intents changed.
+
+        The shortlist was ranked, today's fetch was run and the next
+        wallpaper was parked, all under the old intents. Clearing only the
+        in-memory list left the other two standing: the next click applied
+        the parked pick, the rebuild came from disk, and ``prepared_<day>``
+        kept the fetch from running. "想看c罗" (2026-10-28 17:41) was answered
+        with six clicks of local stock and first searched at midnight.
+        """
+        day = now.date().isoformat()
+        self.shortlist = []
+        self._prepared_on = None
+        for key in (
+            f"prepared_{day}",
+            f"prepare_retry_at_{day}",
+            f"prepare_retry_count_{day}",
+            "empty_prepare_at",
+        ):
+            self._state_clear(key)
+        self._supersede_prepared()
+        self._state_clear(PREPARED_KEY)
+        self.conn.commit()
 
     def _host_failed(self, host: str) -> bool:
         failed_at = self._failed_hosts.get(host)
@@ -341,8 +367,14 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
                 seen.add(key)
         logger.info(f"{len(pool)} candidate(s) including the local stock")
 
-    def _weather(self) -> tuple[int, str]:
-        """Today's conditions for the scoring bonus, or a neutral 0."""
+    def _weather(self, network: bool) -> tuple[int, str]:
+        """Today's conditions for the scoring bonus, or a neutral 0.
+
+        Without ``network`` only a cached reading counts. The disk-only
+        rebuild used to ask Open-Meteo too, and with the host unreachable a
+        click on a drained queue waited the full timeout (2026-11-18 16:58:
+        "warm-up took 37.2 s", 30 of them the weather).
+        """
         if not self.cfg.weather.enabled:
             return 0, ""
         try:
@@ -352,18 +384,23 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
                 self.cfg.weather.latitude,
                 self.cfg.weather.longitude,
                 self.cfg.weather.cache_minutes,
+                fetch=network,
             )
+            if weather is None:
+                return 0, ""
             return weather.code, weather_label(weather.code)
         except Exception as exc:
             logger.warning(f"weather unavailable, scoring neutral: {exc}")
             return 0, ""
 
-    def _rank_pool(self, pool, now, counters, *, allow_review: bool) -> None:
+    def _rank_pool(self, pool, now, counters, *, allow_review: bool,
+                   network: bool) -> None:
         """Score one pool and make it today's shortlist.
 
         Both ways in land here: the daily network pass and the disk-only
         rebuild a click triggers. They differ in where the candidates come
-        from, not in how they are judged.
+        from, not in how they are judged -- and in whether this step may go
+        online at all (``network``).
         """
         data_dir = Path(self.cfg.app.data_dir)
         recent = self._recent_styles()
@@ -384,7 +421,7 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             ).fetchall()
         ]
         self.budget.warn_if_needed()
-        weather_code, weather_text = self._weather()
+        weather_code, weather_text = self._weather(network)
         decisions = self._evaluate(
             pool, data_dir, profile, recent, weather_code,
             weather_text, recent_hashes, counters, hour=now.hour,
@@ -481,9 +518,8 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         for source in self.sources:
             # A click that arrives mid-fetch must not wait out every source:
             # the fetch takes tens of seconds and the user is staring at an
-            # unchanged desktop. The tick that answers the click rebuilds with
-            # whatever arrived (prepare is skipped once the day is done, so
-            # this aborted pass costs nothing).
+            # unchanged desktop. The click is answered from whatever arrived,
+            # and the pass is left unfinished for the next tick (see below).
             if self.should_stop():
                 logger.info("prepare stopped early: a manual change is waiting")
                 break
@@ -540,9 +576,19 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         )
 
         counters = {"downloads": 0, "analyses": 0}
-        self._rank_pool(pool, now, counters, allow_review=not force)
+        self._rank_pool(pool, now, counters, allow_review=not force, network=True)
         data_dir = Path(self.cfg.app.data_dir)
         self._materialize(data_dir, counters)
+        if self.should_stop():
+            # A click cut this pass short. The shortlist holds what arrived so
+            # far, which is what the click draws on, but it is not the day's
+            # pool: recording the day as done here is how a click three
+            # seconds into the boot pass (2026-11-10 09:27) left "media plan:
+            # 0" and a day that never fetched again. The next tick reruns it;
+            # previews and analyses are cached, so the repeat is cheap.
+            self.conn.commit()
+            logger.info("prepare interrupted; the next tick runs it again")
+            return
         if dry_run:
             # A dry run reports what it would pick; it must not mark the day
             # or leave a retry throttle behind for the real run.

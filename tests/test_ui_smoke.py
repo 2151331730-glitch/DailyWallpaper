@@ -489,30 +489,139 @@ def test_a_click_on_a_long_queue_still_parks_the_next_wallpaper(monkeypatch):
     assert "prepare_local" not in calls
 
 
-def test_worker_reports_busy_while_a_tick_runs():
-    import threading
+def test_worker_is_busy_only_while_a_click_is_answered(monkeypatch):
+    """Background passes run for minutes and a click cuts them short.
 
+    Counting them as busy greyed "换一张" out as "正在更换…" for 148 s on
+    2026-11-19 while a retry pass nobody asked for was running.
+    """
+    import threading
+    import time
+
+    from dailywallpaper.ui import worker as worker_mod
     from dailywallpaper.ui.worker import Worker
 
-    started = threading.Event()
-    release = threading.Event()
+    monkeypatch.setattr(worker_mod, "_screen_is_busy", lambda: False)
+    background = threading.Event()
+    release_background = threading.Event()
+    clicked = threading.Event()
+    release_click = threading.Event()
+
+    class _Result:
+        action = "applied"
+        reason = ""
 
     class _M:
         pipeline = None
         clock = None
 
         def tick(self, dry_run=False, manual=False, startup=False):
-            started.set()
-            release.wait(5)
+            if manual:
+                clicked.set()
+                release_click.wait(5)
+            else:
+                background.set()
+                release_background.wait(5)
+            return _Result()
 
     worker = Worker(lambda: _M(), interval=60)
     worker.start()
     try:
-        assert started.wait(2) is True
+        assert background.wait(2) is True
+        assert worker.busy() is False
+
+        assert worker.change_now() is True
         assert worker.busy() is True
+        release_background.set()
+        assert clicked.wait(2) is True
+        assert worker.busy() is True
+
+        release_click.set()
+        deadline = time.monotonic() + 2
+        while worker.busy():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
     finally:
-        release.set()
+        release_background.set()
+        release_click.set()
         worker.stop()
+
+
+def test_a_changed_intent_reruns_today_s_pass_and_parks_from_it(
+    monkeypatch, tmp_path
+):
+    """The pool is thrown away on the tick thread, then the network pass runs
+    and parks its pick -- a new search is fetched now instead of tomorrow."""
+    import time
+    from datetime import datetime
+
+    from dailywallpaper.db import connect, migrate
+    from dailywallpaper.ui import worker as worker_mod
+    from dailywallpaper.ui.worker import Worker
+
+    monkeypatch.setattr(worker_mod, "_screen_is_busy", lambda: False)
+    db = tmp_path / "app.db"
+    ui_conn = connect(db)
+    migrate(ui_conn)
+    calls = []
+
+    class _Pipeline:
+        def __init__(self):
+            self.shortlist = ["old"]
+
+        def invalidate(self, now):
+            calls.append("invalidate")
+            self.shortlist = []
+
+        def prepare(self, now, force=False, dry_run=False):
+            calls.append("prepare")
+            self.shortlist = ["fresh"]
+
+        def prepare_local(self, now):
+            calls.append("prepare_local")
+            return True
+
+        def prepare_next(self, now):
+            calls.append("prepare_next")
+            return True
+
+    class _Clock:
+        def now(self):
+            return datetime(2026, 10, 28, 17, 42)
+
+    class _Result:
+        action = "already_changed"
+        reason = ""
+
+    class _M:
+        def __init__(self):
+            self.pipeline = _Pipeline()
+            self.clock = _Clock()
+            self.conn = connect(db)  # built on the worker's own thread
+
+        def tick(self, dry_run=False, manual=False, startup=False):
+            calls.append("tick")
+            return _Result()
+
+    worker = Worker(_M, interval=0.05)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2
+        while calls.count("tick") < 2:  # the boot tick and one periodic tick
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        ui_conn.execute("insert into state(key,value) values('pool_dirty','1')")
+        ui_conn.commit()
+        while "invalidate" not in calls or "prepare_next" not in calls[
+            calls.index("invalidate"):
+        ]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        worker.stop()
+
+    after = calls[calls.index("invalidate"):]
+    assert after[:4] == ["invalidate", "tick", "prepare", "prepare_next"]
 
 
 def test_poll_shows_busy_while_the_worker_works(qapp, tmp_path):

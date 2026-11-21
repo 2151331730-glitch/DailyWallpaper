@@ -756,6 +756,32 @@ def test_a_click_takes_another_model_s_verdict_rather_than_the_archive(tmp_path)
     assert provider.calls == 0
 
 
+def test_the_disk_rebuild_never_waits_on_the_weather(tmp_path):
+    """2026-11-18 16:58: a 37 s rebuild, 30 s of it a weather timeout."""
+    cfg = _config(tmp_path)
+    assert cfg.weather.enabled
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    _local_row(cfg, conn, 0)
+    conn.commit()
+
+    requested = []
+
+    class NoNetwork:
+        # Raising would not do: the weather lookup swallows any exception.
+        def get(self, url, *args, **kwargs):
+            requested.append(url)
+            raise ConnectionError("offline")
+
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    vision = VisionClient(Provider([]), conn, cfg.vision.pricing)
+    budget = BudgetGuard(conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, clock)
+    pipeline = RealPipeline(cfg, conn, NoNetwork(), [Source([])], vision, budget)
+
+    assert pipeline.prepare_local(clock.now()) is True
+    assert requested == []
+
+
 def test_the_local_pool_frees_a_slot_for_every_picture_it_spends(tmp_path):
     """补 ≈ 换: an applied picture and a gate-rejected one both leave the window.
 
@@ -1847,6 +1873,35 @@ def test_prepare_stops_when_asked_so_a_manual_click_is_not_stuck(tmp_path):
     pipeline.prepare(clock.now())
 
     assert provider.calls == 1
+
+
+def test_an_interrupted_prepare_does_not_close_the_day(tmp_path):
+    """2026-11-10 09:27: a click 3 s into the boot pass ended the day's fetch.
+
+    The aborted pass fell through to the bookkeeping, so the process said
+    "already prepared today" until midnight and nothing new arrived.
+    """
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    provider = Provider([_scores(90, 10)])
+    cfg, conn, pipeline, budget = _pipeline(tmp_path, ImageSession(), provider, clock)
+    clicked = {"value": True}
+    pipeline.should_stop = lambda: clicked["value"]
+
+    pipeline.prepare(clock.now())
+
+    assert provider.calls == 0
+    assert conn.execute(
+        "select 1 from state where key='prepared_2026-10-18'"
+    ).fetchone() is None
+
+    clicked["value"] = False
+    pipeline.prepare(clock.now())
+
+    assert provider.calls > 0
+    assert pipeline.shortlist
+    assert conn.execute(
+        "select 1 from state where key='prepared_2026-10-18'"
+    ).fetchone() is not None
 
 
 def test_a_forced_prepare_retries_a_source_marked_down(tmp_path):

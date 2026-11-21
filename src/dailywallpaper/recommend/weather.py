@@ -12,7 +12,9 @@ import requests
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 DEFAULT_TIMEZONE = "Asia/Shanghai"
-REQUEST_TIMEOUT = 30
+# The answer is a few hundred bytes and only nudges the score; when the host
+# is unreachable (every day 2026-11-18..21) each pass sat out the full wait.
+REQUEST_TIMEOUT = 10
 
 
 class WeatherError(RuntimeError):
@@ -97,12 +99,15 @@ def fetch_weather(session: requests.Session, latitude: float, longitude: float) 
 
 
 def cached_weather(
-    session, conn, latitude: float, longitude: float, cache_minutes: int, now=None
-) -> WeatherNow:
+    session, conn, latitude: float, longitude: float, cache_minutes: int,
+    now=None, fetch: bool = True,
+) -> WeatherNow | None:
     """Return weather for a coordinate pair, reusing a recent cached reading.
 
     The reading lives in the ``state`` table so a restart inside the cache
-    window still avoids a network call.
+    window still avoids a network call. ``fetch=False`` answers from that
+    cache alone and returns None without a fresh reading: the disk-only
+    rebuild a click waits on must never stand behind a web request.
     """
     moment = now or datetime.now(timezone.utc)
     key = f"weather_{latitude}_{longitude}"
@@ -119,6 +124,8 @@ def cached_weather(
                 )
         except (ValueError, KeyError, TypeError):
             pass
+    if not fetch:
+        return None
     weather = fetch_weather(session, latitude, longitude)
     conn.execute(
         "INSERT INTO state(key,value) VALUES(?,?) "

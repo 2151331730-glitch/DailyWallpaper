@@ -146,13 +146,10 @@ class CommandService:
         return list_intents(self.conn)
 
     def remove_intent(self, intent_id: int) -> None:
-        """Drop one intent and make the prepared shortlist stale."""
+        """Drop one intent; the worker rebuilds the pool at its next tick."""
         from dailywallpaper.recommend.intents import remove_intent
 
         remove_intent(self.conn, intent_id)
-        reset = getattr(self.runner, "reset_shortlist", None)
-        if reset is not None:
-            reset()
 
     def sound_enabled(self) -> bool:
         probe = getattr(self.apply_service, "sound_enabled", None)

@@ -252,11 +252,100 @@ def test_undo_without_history_returns_false(tmp_path):
 
 def test_undo_reopens_the_previous_we_project(tmp_path):
     we = _FakeWe()
+    # closeWallpaper stops the picture, not the process.
+    we.running = lambda: True
     conn, wid, service = _service(tmp_path, we=we)
     service.apply(wid, tmp_path / "new.jpg")
 
     assert service.undo_last() is True
     assert we.opened[-1] == "D:/we/scene.pkg"
+
+
+def test_a_stopped_engine_s_stale_selection_is_not_what_a_change_replaced(tmp_path):
+    """2026-11-19: every change since 11-10 recorded the same old scene.
+
+    WE was not running, but its config still named the last live wallpaper
+    it played. Undo then reopened that scene -- booting Wallpaper Engine from
+    the UI thread -- instead of putting the previous picture back.
+    """
+    we = _FakeWe(current="D:/we/old-scene/scene.pkg")
+    we.rendering_now = False
+    we.running = lambda: False
+    conn, wid, service = _service(tmp_path, we=we)
+
+    assert service.apply(wid, tmp_path / "new.jpg") is True
+    row = conn.execute("select previous_we_config_json from change_log").fetchone()
+    assert row[0] == '{"file": ""}'
+
+    assert service.undo_last() is True
+    assert we.opened == []
+    assert service.applier.restored[-1].wallpaper.endswith("old.jpg")
+
+
+def test_undo_never_boots_a_stopped_engine_for_an_old_row(tmp_path):
+    # Rows written before the fix name a WE project regardless; with the
+    # engine down the picture underneath is what the user was looking at.
+    we = _FakeWe(current="")
+    we.running = lambda: False
+    conn, wid, service = _service(tmp_path, we=we)
+    old = tmp_path / "old.jpg"
+    conn.execute(
+        "insert into change_log(change_date,wallpaper_id,previous_wallpaper,"
+        "previous_we_config_json,method,applied_at,success)"
+        " values('2026-11-19',?,?,?,'manual','2026-11-19T11:23:01',1)",
+        (wid, str(old), '{"file": "D:/we/old-scene/scene.pkg"}'),
+    )
+    conn.commit()
+
+    assert service.undo_last() is True
+    assert we.opened == []
+    assert service.applier.restored[-1].wallpaper == str(old)
+
+
+def test_undoing_a_live_wallpaper_takes_wallpaper_engine_off_the_picture(tmp_path):
+    from dailywallpaper.apply.we_applier import WeApplier
+
+    project = tmp_path / "333" / "project.json"
+    project.parent.mkdir()
+    project.write_bytes(b"x")
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    conn.execute(
+        "insert into wallpapers(source,source_id,media_type,created_at)"
+        " values('we_workshop','333','scene','x')"
+    )
+    conn.commit()
+    wid = conn.execute("select id from wallpapers").fetchone()[0]
+    # Engine stopped: the cold start draws the new scene over our picture.
+    control = _FakeWe(current="D:/we/old-scene/scene.pkg")
+    control.rendering_now = False
+    up = {"value": False}
+    control.running = lambda: up["value"]
+
+    def open_and_draw(file, monitor=0):
+        control.opened.append(str(file).replace("\\", "/"))
+        control._current = _resolve_package(file)
+        control.rendering_now = True
+        up["value"] = True
+        return True
+
+    control.open = open_and_draw
+    control.start = lambda: up.update(value=True)
+    picture = tmp_path / "before.jpg"
+    picture.write_bytes(b"x")
+    applier = _FakeApplier(wallpaper=str(picture))
+    service = ApplyService(
+        conn, applier, we=control,
+        dynamic_applier=WeApplier(control, sleep=lambda s: None),
+        sleep=lambda s: None,
+    )
+    assert service.apply(wid, project) is True
+    assert control.rendering_now is True
+
+    assert service.undo_last() is True
+
+    assert applier.restored[-1].wallpaper == str(picture)
+    assert control.rendering_now is False  # the scene is off the desktop
 
 
 def test_undo_refuses_a_missing_previous_wallpaper(tmp_path):
@@ -342,7 +431,9 @@ def test_a_real_we_applier_works_through_the_service(tmp_path):
     row = conn.execute("select method, previous_wallpaper, success from change_log").fetchone()
     assert row["method"] == "we"
     assert row["success"] == 1
-    assert row["previous_wallpaper"] == "D:/we/old/project.json"
+    # The desktop picture, not WE's config file: undo restores it with the
+    # static applier, and a project.json is not a Windows wallpaper.
+    assert row["previous_wallpaper"] == "C:/old.jpg"
 
 
 def test_a_static_apply_releases_wallpaper_engine(tmp_path):

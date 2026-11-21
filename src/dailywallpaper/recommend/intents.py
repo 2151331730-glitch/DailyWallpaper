@@ -256,6 +256,11 @@ def list_intents(conn) -> list[dict]:
 
 def remove_intent(conn, intent_id: int) -> None:
     conn.execute("delete from user_intents where id=?", (intent_id,))
+    # Same signal as ``store``: the pool and the parked pick were chosen with
+    # this intent in force.
+    conn.execute(
+        "insert or replace into state(key,value) values('pool_dirty','1')"
+    )
     conn.commit()
 
 
