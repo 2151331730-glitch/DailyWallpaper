@@ -73,7 +73,13 @@ def test_what_the_user_searched_for_is_downloaded_first(tmp_path):
     root = tmp_path / "steam_workshop"
     _remote(conn, "111", 95, root)
     _remote(conn, "222", 61, root)
+    _remote(conn, "333", 62, root)
+    # One spells the name; the other only carries the tag its search left.
     conn.execute("update wallpapers set title='C罗 皇马时期' where source_id='222'")
+    conn.execute(
+        "update wallpapers set title='CR7 RONALDO 4K',"
+        " tags_json='[\"Scene\", \"search:cristiano ronaldo\"]' where source_id='333'"
+    )
     intents.store(
         conn,
         {"kind": "search", "polarity": 1, "tags": [], "query_zh": "c罗",
@@ -82,9 +88,9 @@ def test_what_the_user_searched_for_is_downloaded_first(tmp_path):
     )
     fake = FakeSteamCmd(root)
 
-    downloaded = _prefetcher(tmp_path, fake, top_n=1).run_once()
+    downloaded = _prefetcher(tmp_path, fake, top_n=2).run_once()
 
-    assert downloaded == ["222"]
+    assert downloaded == ["333", "222"]
 
 
 def test_the_best_missing_item_is_downloaded(tmp_path):

@@ -334,10 +334,11 @@ class EvaluateMixin:
                                 " after the provider failed"
                             )
                             record = stale
-                # Fetched for a search, or named as its subject -- the second
-                # is what still recognises it in a rebuild from disk.
-                hit = candidate.search_hit or matches_search(
-                    terms, candidate.title, record.scores.subject
+                # Fetched for a search (its tags say which), or named as the
+                # subject in its title or by the model.
+                hit = matches_search(
+                    terms, candidate.title, " ".join(candidate.tags),
+                    record.scores.subject,
                 )
                 gate_reasons = hard_gate(record.scores)
                 if hit:

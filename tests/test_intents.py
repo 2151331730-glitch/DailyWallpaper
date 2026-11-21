@@ -188,7 +188,8 @@ def test_search_intents_go_to_sources_that_can_search(tmp_path):
     assert ("wallhaven", "cristiano ronaldo", 20, 1) in calls
     assert all(call[0] != "bing" for call in calls)
     assert len(found) == 2
-    assert all(candidate.search_hit for candidate in found)
+    # The query each result answered rides along in its tags (and tags_json).
+    assert all("search:cristiano ronaldo" in candidate.tags for candidate in found)
 
 
 def test_a_search_hit_is_named_by_the_whole_query_not_a_character(tmp_path):
@@ -198,6 +199,12 @@ def test_a_search_hit_is_named_by_the_whole_query_not_a_character(tmp_path):
 
     assert intents.matches_search(terms, "锻_C罗")
     assert intents.matches_search(terms, "4k8n1x", "Cristiano Ronaldo celebrating")
+    # Real hits of 2026-11-21 that spell neither query: the search tag counts.
+    assert intents.matches_search(
+        terms, "CR7 RONALDO 4K -ZO6", '["Scene", "search:cristiano ronaldo"]',
+        "Smiling man in red jacket",
+    )
+    assert not intents.matches_search(terms, "CR7 RONALDO 4K -ZO6", '["Scene"]')
     # What Steam's trend listing returned for "c罗" on 2026-11-21.
     for title in ("cherrycandy玛丽罗斯", "罗小黑派对", "斗罗大陆-比比东", "Forward Air Base"):
         assert not intents.matches_search(terms, title)

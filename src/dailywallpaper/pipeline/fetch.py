@@ -74,11 +74,20 @@ class FetchMixin:
             # Interleave the sources before cutting: taking the head of a
             # concatenation would spend the whole quota on Steam and drop
             # every Wallhaven hit.
-            found.extend(interleave(batches)[:per_query])
+            # Each result carries the query it answered as a tag, which
+            # ``upsert_wallpaper`` keeps in tags_json: a Wallhaven title is
+            # its id, Steam's "CR7 RONALDO 4K" does not spell the query, and
+            # the model called both "a man in a red jacket" / "a footballer".
+            # The tag is what still says "searched for" in a rebuild from
+            # disk and to the prefetcher, and it stops counting the moment
+            # the intent is removed (see ``intents.matches_search``).
+            mark = f"search:{(en or zh).strip().casefold()}"
+            found.extend(
+                replace(candidate, tags=[*candidate.tags, mark])
+                for candidate in interleave(batches)[:per_query]
+            )
         # Never more than the agreed share, even if both sources over-deliver.
-        # Marked as hits: a Wallhaven result is titled with its id, and the
-        # model may describe Ronaldo as "a footballer in a white kit".
-        found = [replace(candidate, search_hit=True) for candidate in found[:target_total]]
+        found = found[:target_total]
         if found:
             logger.info(f"search intents: {len(found)} candidate(s) fetched")
         return found

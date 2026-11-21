@@ -33,8 +33,6 @@ class Candidate:
     # Row id when the candidate came from the database. Upserting such a
     # candidate would overwrite its remote URLs with local paths.
     known_id: int = 0
-    # A source returned it for one of the user's search intents.
-    search_hit: bool = False
 
 
 class SourceError(RuntimeError):
