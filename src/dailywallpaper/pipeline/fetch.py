@@ -21,8 +21,8 @@ class FetchMixin:
     def _fetch_search_candidates(self, now, today: str) -> list:
         """Fetch each active search intent from the sources that can search.
 
-        Steam accepts the user's own language; Wallhaven's q is English-only,
-        so the classifier supplies both spellings.
+        The classifier supplies both spellings; the sources are asked in
+        English, which is the only one both of them actually search on.
         """
         from dailywallpaper.recommend.intents import search_queries
 
@@ -49,12 +49,13 @@ class FetchMixin:
                     continue
                 # Matched by name, not isinstance: the source classes are
                 # interchangeable in tests and the site only needs the kind.
-                if name == "SteamWorkshopSource":
-                    text = zh or en
-                elif name == "WallhavenSource":
-                    text = en or zh
-                else:
+                if name not in ("SteamWorkshopSource", "WallhavenSource"):
                     continue
+                # English first for both. Wallhaven's q ignores Chinese, and
+                # Steam's Web API does not filter on it at all: "c罗" matched
+                # 41335 items -- the whole workshop -- where "Cristiano
+                # Ronaldo" matched 750, all of them him (2026-11-21).
+                text = en or zh
                 if not text:
                     continue
                 try:

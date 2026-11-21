@@ -28,11 +28,10 @@ MATURE = {"mature", "questionable"}
 _BROWSE_ID = re.compile(r"filedetails/\?id=(\d+)")
 _BROWSE_IMG = re.compile(r'<img[^>]+src="([^"]+)"[^>]*alt="([^"]*)"')
 BROWSE_WINDOW = 2500
-# A search must be ranked by relevance over the whole workshop. The daily
-# listing's "trending in the last 30 days" only *filters* by the text, and
-# Steam splits Chinese into single characters: "c罗" returned 玛丽罗斯 and
-# 罗小黑派对 and not one Ronaldo (checked 2026-11-21), where the relevance
-# sort returned 20 of 20.
+# A search must be ranked by relevance over the whole workshop, not by the
+# daily listing's "trending in the last 30 days". Checked 2026-11-21: trend +
+# "c罗" gave 玛丽罗斯 and 罗小黑派对 and not one Ronaldo; relevance + "Cristiano
+# Ronaldo" gave him in every result, from the API and the web page alike.
 TEXT_SEARCH_QUERY_TYPE = 11  # EPublishedFileQueryType RankedByTextSearch
 
 
@@ -112,7 +111,6 @@ class SteamWorkshopClient:
             "return_tags": "true",
         }
         if search_text:
-            # Steam's search_text accepts Chinese titles as well as English.
             params["search_text"] = search_text
         response = self.session.get(self.url, params=params, timeout=self.timeout)
         response.raise_for_status()

@@ -182,8 +182,9 @@ def test_search_intents_go_to_sources_that_can_search(tmp_path):
     )
 
     # One search takes half the 40-analysis budget; Wallhaven only needs one
-    # page (max_pages=1), Steam keeps its usual page size.
-    assert ("steam", "C罗", 20) in calls
+    # page (max_pages=1), Steam keeps its usual page size. Both are asked in
+    # English: Steam's API matched "c罗" against the whole workshop.
+    assert ("steam", "cristiano ronaldo", 20) in calls
     assert ("wallhaven", "cristiano ronaldo", 20, 1) in calls
     assert all(call[0] != "bing" for call in calls)
     assert len(found) == 2
