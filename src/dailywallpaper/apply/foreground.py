@@ -213,9 +213,21 @@ def fullscreen_foreground() -> str | None:
         return None
 
 
-def user_is_busy() -> bool:
-    """True while a game, fullscreen video or presentation owns the screen."""
+def busy_reason() -> str | None:
+    """What owns the screen, or None when nothing does.
+
+    Five boots here deferred the parked wallpaper with "a fullscreen app owns
+    the screen" moments after login -- the old picture stayed ~15 s and then
+    switched, which is one candidate for the "开机闪一下" report -- and the log
+    could not say which probe fired or what the window was.
+    """
     state = notification_state()
     if state in BUSY_STATES:
-        return True
-    return fullscreen_foreground() is not None
+        return f"shell notification state {state}"
+    name = fullscreen_foreground()
+    return None if name is None else f"fullscreen window class {name!r}"
+
+
+def user_is_busy() -> bool:
+    """True while a game, fullscreen video or presentation owns the screen."""
+    return busy_reason() is not None

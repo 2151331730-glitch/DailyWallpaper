@@ -47,6 +47,66 @@ def test_black_bars_rejected(tmp_path):
     assert "black_bars" in result.reasons
 
 
+def test_pillar_bars_rejected(tmp_path):
+    arr = np.full((320, 512, 3), 200, dtype=np.uint8)
+    arr[:, :40] = 3  # JPEG-ish near-black, not exactly 0
+    arr[:, -36:] = 3
+    path = tmp_path / "pillars.png"
+    Image.fromarray(arr).save(path)
+
+    assert "black_bars" in prefilter(path, _candidate(), SourcesSection(), []).reasons
+
+
+def test_a_workshop_cover_s_padding_is_not_the_wallpaper_s(tmp_path):
+    # Steam pads every cover to its square card; the scene itself is 16:9.
+    arr = np.full((512, 512, 3), 200, dtype=np.uint8)
+    arr[:112, :] = 0
+    arr[-112:, :] = 0
+    path = tmp_path / "cover.png"
+    Image.fromarray(arr).save(path)
+
+    for media in ("scene", "video"):
+        reasons = prefilter(path, _candidate(0, 0, media_type=media), SourcesSection(), []).reasons
+        assert "black_bars" not in reasons, media
+
+
+def _dark_art(tmp_path, name, paint):
+    arr = np.zeros((320, 512, 3), dtype=np.uint8)
+    paint(arr)
+    path = tmp_path / name
+    Image.fromarray(arr).save(path)
+    return path
+
+
+def test_dark_pictures_are_not_mistaken_for_bars(tmp_path):
+    """105 of 143 "black_bars" rejections on 2026-11-21 had no bars at all:
+    a portrait on a black backdrop, a black hole, clouds under a night sky.
+    Dark and moody is what this library's ratings like best."""
+
+    def portrait(arr):  # black above and beside the subject, body to the bottom edge
+        arr[100:, 150:360] = 180
+
+    def subject_on_black(arr):  # centred, black on all four sides
+        arr[90:230, 180:330] = 220
+
+    def night_sky(arr):  # black top half, clouds to every other edge
+        arr[160:, :] = 230
+        arr[::7, ::11] = 255  # a few stars
+
+    def one_dark_side(arr):  # black on the left only
+        arr[:, 150:] = 120
+
+    for name, paint in (
+        ("portrait.png", portrait),
+        ("subject.png", subject_on_black),
+        ("sky.png", night_sky),
+        ("side.png", one_dark_side),
+    ):
+        path = _dark_art(tmp_path, name, paint)
+        reasons = prefilter(path, _candidate(), SourcesSection(), []).reasons
+        assert "black_bars" not in reasons, name
+
+
 def test_duplicate_rejected_by_hash(tmp_path):
     path = tmp_path / "dup.png"
     _checkerboard().save(path)

@@ -74,3 +74,25 @@ def test_now_iso_format():
 
 def test_today_iso_format():
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", today_iso())
+
+
+def test_verdicts_of_the_old_black_bars_test_are_dropped(tmp_path):
+    """It turned down dark pictures with no bars (105 of 143 on 2026-11-21);
+    the verdicts would otherwise keep them out for another 30 days."""
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    conn.execute("PRAGMA user_version=4")
+    for wid in (1, 2, 3):
+        conn.execute(
+            "insert into wallpapers(id,source,source_id,created_at) values(?,'t',?,'x')",
+            (wid, str(wid)),
+        )
+    conn.executemany(
+        "insert into rejections(wallpaper_id,reason,created_at) values(?,?,'x')",
+        [(1, "gate@v3: black_bars"), (2, "gate@v3: blur, black_bars"), (3, "gate@v3: quality")],
+    )
+    conn.commit()
+
+    migrate(conn)
+
+    assert [row[0] for row in conn.execute("select wallpaper_id from rejections")] == [3]

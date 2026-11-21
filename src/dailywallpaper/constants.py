@@ -7,6 +7,13 @@ the same for the sound key. One place now, imported everywhere.
 
 # A rating this low means "never show me this again".
 BANNED_MAX_RATING = 2
+# A rating this high means "I like this one" (kept on disk, may come back).
+# Ratings are 1-10 since schema v2; the two places that asked for ">= 4" were
+# written for the old five-point scale, where 4-5 was the top. On ten points
+# 4 is below this user's own average (4.55 over 399 ratings), so a picture
+# rated 4/10 was protected as a favourite and offered back as "以前用过、评价
+# 不错的一张". 7-10 is the same top 40% of the scale that 4-5 was.
+LIKED_MIN_RATING = 7
 # The tray sound switch, stored in the state table.
 SOUND_KEY = "sound_enabled"
 # WE forgets its mute state on restart; the guard re-asserts it this often.

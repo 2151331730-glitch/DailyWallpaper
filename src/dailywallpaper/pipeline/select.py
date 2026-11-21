@@ -7,7 +7,7 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 
-from dailywallpaper.constants import BANNED_MAX_RATING
+from dailywallpaper.constants import BANNED_MAX_RATING, LIKED_MIN_RATING
 from dailywallpaper.db import now_iso
 from dailywallpaper.models import Decision
 from dailywallpaper.state.machine import PREPARED_KEY
@@ -41,12 +41,12 @@ class SelectMixin:
             join wallpapers w on w.id = d.wallpaper_id
             left join ratings r on r.wallpaper_id = w.id
             where d.status = 'applied'
-              and (r.rating is null or r.rating >= 4)
+              and (r.rating is null or r.rating >= ?)
               and d.wallpaper_id <> ?
             order by d.final_score desc, d.id desc
             limit 20
             """,
-            (current_id,),
+            (LIKED_MIN_RATING, current_id),
         ).fetchall()
         data_dir = Path(self.cfg.app.data_dir) / "wallpapers"
         for row in rows:

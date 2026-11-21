@@ -501,7 +501,10 @@ class ApplyService:
         if foreground.user_is_busy():
             self.last_deferred = True
             self.last_error = "全屏应用正在运行，稍后再换"
-            logger.info("apply deferred: a fullscreen app owns the screen")
+            logger.info(
+                "apply deferred: a fullscreen app owns the screen"
+                f" ({foreground.busy_reason() or 'gone again'})"
+            )
             return False
         if not self._inspection_passes(Path(image_path)):
             return False

@@ -85,6 +85,7 @@ class MainWindow(QWidget):
             self.rating_service,
             on_undo=self._undo,
             on_rate=self._open_rating_for,
+            load=False,  # built the first time the tab is opened
         )
         self.cost = CostPage(CostService(conn, SystemClock()), budget_cny)
         self.tabs.addTab(self.today, "今日")
@@ -210,7 +211,8 @@ class MainWindow(QWidget):
             self.rating_service, wallpaper_id, self, budget=budget,
             vision=getattr(self.config, "vision", None),
         ).exec()
-        self.history.refresh()
+        if self.tabs.currentWidget() is self.history:
+            self.history.refresh()
         self.refresh()
 
     def _sync_rating_status(self, wallpaper_id=None) -> None:

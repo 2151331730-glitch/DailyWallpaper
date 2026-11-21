@@ -15,12 +15,14 @@ import logging
 import time
 from pathlib import Path
 
+from dailywallpaper.constants import LIKED_MIN_RATING
+
 logger = logging.getLogger(__name__)
 
 DAY = 86400
-# A wallpaper rated 4-5 is the user's own statement of taste. Losing the file
+# A liked wallpaper is the user's own statement of taste. Losing the file
 # would also break ``repeat_pick`` on a day when the pool runs dry.
-FAVOURITE_MIN_RATING = 4
+FAVOURITE_MIN_RATING = LIKED_MIN_RATING
 # What the oldest-first trim deletes first. On 2026-11-18 the folder held 75
 # originals, 67 of them already shown; of 47 scored, never-shown candidates
 # exactly one still had its file, so a day without the image host could only

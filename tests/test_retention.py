@@ -168,3 +168,26 @@ def test_a_shown_favourite_is_still_protected(tmp_path):
     cleanup(tmp_path, _config(tmp_path, wallpapers_max=1), conn)
 
     assert favourite.exists() and unshown.exists()
+
+
+def test_a_four_out_of_ten_is_not_a_favourite(tmp_path):
+    """">= 4" was the top of the old five-point scale; on ten points it is
+    below this user's average, and it pinned mediocre pictures on disk."""
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    meh = _aged(tmp_path / "wallpapers" / "1.jpg", 5)
+    liked = _aged(tmp_path / "wallpapers" / "2.jpg", 6)
+    newest = _aged(tmp_path / "wallpapers" / "3.jpg", 1)
+    for wid, rating in ((1, 4), (2, 8)):
+        _applied(conn, wid)
+        conn.execute(
+            "insert into ratings(wallpaper_id,rating,created_at) values(?,?,'x')",
+            (wid, rating),
+        )
+    _wallpaper(conn, 3)
+    conn.commit()
+
+    cleanup(tmp_path, _config(tmp_path, wallpapers_max=1), conn)
+
+    assert liked.exists() and newest.exists()
+    assert not meh.exists()

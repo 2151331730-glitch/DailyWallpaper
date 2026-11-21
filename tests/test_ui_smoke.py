@@ -1460,3 +1460,25 @@ def test_settings_proxy_test_reports_a_dead_port(qapp, tmp_path):
     page.test_proxy()
 
     assert "连不上" in page.status.text()
+
+
+def test_the_history_tab_is_built_when_first_opened(qapp, tmp_path):
+    """Ninety thumbnails cost ~0.65 s at launch, before the tray icon showed."""
+    from dailywallpaper.db import connect, migrate
+    from dailywallpaper.ui.main_window import MainWindow
+
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    conn.execute("insert into wallpapers(source,source_id,title,created_at) values('t','1','x','x')")
+    conn.execute(
+        "insert into decisions(decision_date,wallpaper_id,explore_score,"
+        "personalize_score,final_score,reason,status,created_at)"
+        " values(date('now'),1,0,0,0,'r','applied','x')"
+    )
+    conn.commit()
+    window = MainWindow(_Service(), conn)
+    assert window.history.row_count == 0
+
+    window.tabs.setCurrentWidget(window.history)
+
+    assert window.history.row_count == 1

@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Spec 6.1, verbatim.
 SCHEMA_SQL = """
@@ -180,6 +180,11 @@ def migrate(conn) -> None:
         ):
             if name not in existing:
                 conn.execute(f"ALTER TABLE change_log ADD COLUMN {name} {ddl}")
+    if version < 5:
+        # The old "black_bars" test turned down dark pictures that had no bars
+        # (105 of 143 here). Its verdicts would keep them out for 30 days;
+        # the prefilter is free, so they are simply judged again.
+        conn.execute("delete from rejections where reason like '%black_bars%'")
     if version < 2:
         # v1 stored -1 / 0 / 1; the ten-point scale arrived in v2.
         conn.execute(

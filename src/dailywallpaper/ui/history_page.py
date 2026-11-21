@@ -22,7 +22,7 @@ HEADERS = ["日期", "缩略图", "标题", "总分", "我的评分"]
 
 
 class HistoryPage(QWidget):
-    def __init__(self, ratings, on_undo, on_rate=None, parent=None):
+    def __init__(self, ratings, on_undo, on_rate=None, parent=None, load=True):
         super().__init__(parent)
         self.ratings = ratings
         self.on_undo = on_undo
@@ -59,7 +59,11 @@ class HistoryPage(QWidget):
         layout.addWidget(self.table)
         layout.addLayout(buttons)
         layout.addWidget(self.status)
-        self.refresh()
+        # The main window builds this at launch, before the tray icon appears;
+        # ninety thumbnails cost ~0.65 s there, so it waits until the tab is
+        # first opened (``load=False``).
+        if load:
+            self.refresh()
 
     def refresh(self) -> None:
         """Rebuild the table, but only when what it shows has changed.

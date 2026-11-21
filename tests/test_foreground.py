@@ -134,3 +134,21 @@ def test_the_guard_leaves_the_screen_alone_while_a_game_is_running(monkeypatch):
 
     assert service.keep_visible() is False
     assert we.calls == []
+
+
+def test_the_reason_names_the_probe_and_the_window(monkeypatch):
+    """Five boots deferred with no way to tell what owned the screen."""
+    monkeypatch.setattr(
+        foreground, "notification_state", lambda: foreground.QUNS_ACCEPTS_NOTIFICATIONS
+    )
+    monkeypatch.setattr(foreground, "fullscreen_foreground", lambda: "UnityWndClass")
+    assert "UnityWndClass" in foreground.busy_reason()
+
+    monkeypatch.setattr(foreground, "notification_state", lambda: foreground.QUNS_BUSY)
+    assert "state 2" in foreground.busy_reason()
+
+    monkeypatch.setattr(
+        foreground, "notification_state", lambda: foreground.QUNS_ACCEPTS_NOTIFICATIONS
+    )
+    monkeypatch.setattr(foreground, "fullscreen_foreground", lambda: None)
+    assert foreground.busy_reason() is None
