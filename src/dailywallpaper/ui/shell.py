@@ -41,6 +41,7 @@ class UiShell:
             on_quit=self._quit,
             on_rate=self.open_rating,
             wallpapers_dir=wallpapers_dir,
+            on_settings=self.show_settings,
         )
         self._notified_for = None
         self._announced_seq = 0
@@ -55,47 +56,34 @@ class UiShell:
         self.window.show()
         self.window.raise_()
 
-    def open_rating(self) -> None:
-        """Show the rating box for the wallpaper on screen right now."""
-        from dailywallpaper.recommend.ratings import RatingsService
-        from dailywallpaper.ui.rating_dialog import RatingDialog
+    def show_settings(self) -> None:
+        """The tray's "设置" entry: the window, on the settings tab."""
+        self.show_window()
+        if self.window.settings is not None:
+            self.window.tabs.setCurrentWidget(self.window.settings)
 
+    def open_rating(self) -> None:
+        """Show the rating box for the wallpaper on screen right now.
+
+        The same dialog path as the window's own button. This one used to
+        build its budget guard from ``service.config`` -- the [app] section,
+        which has no budget -- so the guard silently came back None and the
+        comment classifier called from the tray was never counted.
+        """
         wallpaper_id = self.service.current_wallpaper_id()
         if wallpaper_id is None:
             return
-        RatingDialog(
-            RatingsService(self.service.conn),
-            wallpaper_id,
-            self.window,
-            budget=self._classify_budget(),
-            vision=getattr(self.service, "full_config", None)
-            and self.service.full_config.vision,
-        ).exec()
-        self.window.refresh()
-        if self.window.tabs.currentWidget() is self.window.history:
-            self.window.history.refresh()
-
-    def _classify_budget(self):
-        """A BudgetGuard so rating comments count against the monthly cap."""
-        config = getattr(self.service, "config", None)
-        if config is None:
-            return None
-        try:
-            from dailywallpaper.cost.budget import BudgetGuard
-            from dailywallpaper.state.machine import SystemClock
-
-            return BudgetGuard(
-                self.service.conn,
-                config.budget.monthly_cny,
-                config.budget.warn_ratio,
-                SystemClock(),
-            )
-        except Exception:
-            return None
+        self.window._open_rating_for(wallpaper_id)
 
     def _settings_saved(self, cfg) -> None:
-        """Hand a saved config to the worker; it applies at the next tick."""
+        """Hand a saved config to the worker; it applies at the next tick.
+
+        The window's copies follow at once: the rating budget and the cost
+        page's "预算 ¥x" were still the values the app started with.
+        """
         self.service.full_config = cfg
+        self.window.config = cfg
+        self.window.cost.budget_cny = cfg.budget.monthly_cny
         if self.worker is not None:
             self.worker.reload_config(cfg)
 

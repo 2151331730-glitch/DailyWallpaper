@@ -51,7 +51,7 @@ class FakeSteamCmd:
         return project
 
 
-def _prefetcher(tmp_path, fake, top_n=2, max_cache_gb=3.0):
+def _prefetcher(tmp_path, fake, top_n=2, max_cache_gb=3.0, keep=12):
     root = tmp_path / "steam_workshop"
     return Prefetcher(
         conn_factory=lambda: connect(tmp_path / "app.db"),
@@ -61,6 +61,7 @@ def _prefetcher(tmp_path, fake, top_n=2, max_cache_gb=3.0):
         top_n=top_n,
         max_cache_gb=max_cache_gb,
         staging=root / "_steamcmd",
+        keep=keep,
     )
 
 
@@ -233,7 +234,7 @@ def test_a_missing_cache_directory_is_not_an_error(tmp_path):
     assert prefetcher.run_once() == []
 
 
-def test_the_best_ranked_item_survives_eviction(tmp_path):
+def test_the_cache_holds_the_best_keep_items_and_nothing_else(tmp_path):
     conn = _conn(tmp_path)
     root = tmp_path / "steam_workshop"
     _remote(conn, "111", 95, root)
@@ -242,13 +243,64 @@ def test_the_best_ranked_item_survives_eviction(tmp_path):
         folder = root / file_id
         folder.mkdir(parents=True)
         (folder / "project.json").write_text("{}", encoding="utf-8")
-        (folder / "blob.bin").write_bytes(b"x" * 2048)
-    prefetcher = _prefetcher(tmp_path, FakeSteamCmd(root), top_n=1, max_cache_gb=0.000001)
+    (root / "_banned").mkdir()
+    prefetcher = _prefetcher(tmp_path, FakeSteamCmd(root), top_n=1, keep=1)
 
     prefetcher.run_once()
 
     assert (root / "111" / "project.json").is_file()
     assert not (root / "222").exists()
+    assert (root / "_banned").exists()
+
+
+def test_a_full_cache_is_not_refilled_every_day(tmp_path):
+    """2026-10-28..11-21: retention cut the folder to 12 each morning and the
+    prefetcher fetched the same 38 items again -- the top six 25 times each.
+    With one owner, a pass over a cache that already holds the top ``keep``
+    downloads nothing, however many times it runs."""
+    conn = _conn(tmp_path)
+    root = tmp_path / "steam_workshop"
+    for index, quality in enumerate((95, 90, 85, 80)):
+        _remote(conn, f"{index}00", quality, root)
+    fake = FakeSteamCmd(root)
+
+    first = _prefetcher(tmp_path, fake, top_n=6, keep=2).run_once()
+    calls = list(fake.calls)
+    for _ in range(3):
+        assert _prefetcher(tmp_path, fake, top_n=6, keep=2).run_once() == []
+
+    assert first == ["000", "100"]
+    assert fake.calls == calls
+    assert sorted(p.name for p in root.iterdir() if not p.name.startswith("_")) == [
+        "000", "100",
+    ]
+
+
+def test_the_parked_and_the_applied_item_outlive_their_rank(tmp_path):
+    import json
+
+    conn = _conn(tmp_path)
+    root = tmp_path / "steam_workshop"
+    for file_id, quality in (("111", 95), ("222", 70), ("333", 60)):
+        _remote(conn, file_id, quality, root)
+        (root / file_id).mkdir(parents=True)
+        (root / file_id / "project.json").write_text("{}", encoding="utf-8")
+    conn.execute(
+        "insert into state(key,value) values('next_wallpaper',?)",
+        (json.dumps({"apply_path": str(root / "333" / "project.json")}),),
+    )
+    applied = conn.execute("select id from wallpapers where source_id='222'").fetchone()[0]
+    conn.execute(
+        "insert into change_log(change_date,wallpaper_id,previous_wallpaper,"
+        "previous_we_config_json,method,applied_at,success)"
+        " values('2026-11-21',?,'','{}','we','x',1)",
+        (applied,),
+    )
+    conn.commit()
+
+    _prefetcher(tmp_path, FakeSteamCmd(root), top_n=1, keep=1).run_once()
+
+    assert sorted(p.name for p in root.iterdir()) == ["111", "222", "333"]
 
 
 def test_setup_ready_needs_both_account_and_steamcmd(tmp_path):

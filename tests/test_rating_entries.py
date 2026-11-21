@@ -170,12 +170,52 @@ def test_history_page_rate_button_needs_a_selection(qapp, tmp_path):
     conn = _db(tmp_path)
     _wallpaper(conn)
     page = HistoryPage(RatingsService(conn), on_undo=lambda: True, on_rate=lambda _: None)
+    assert page.rate_button.isEnabled() is False
+
     page.table.selectRow(0)
+
     assert page.rate_button.isEnabled() is True
 
-    page.refresh()
 
-    assert page.rate_button.isEnabled() is False
+def test_the_periodic_refresh_keeps_the_selection_and_the_table(qapp, tmp_path):
+    """Every 30 s the open tab rebuilt ninety thumbnails (~0.8 s frozen) and
+    cleared the row the user had picked to rate."""
+    from dailywallpaper.recommend.ratings import RatingsService
+    from dailywallpaper.ui.history_page import HistoryPage
+
+    conn = _db(tmp_path)
+    wid = _wallpaper(conn)
+    page = HistoryPage(RatingsService(conn), on_undo=lambda: True, on_rate=lambda _: None)
+    page.table.selectRow(0)
+    widget = page.table.cellWidget(0, 1)
+
+    page.refresh()
+    assert page.table.cellWidget(0, 1) is widget  # nothing changed, nothing rebuilt
+    assert page.rate_button.isEnabled() is True
+
+    RatingsService(conn).rate(wid, 7)
+    page.refresh()
+    assert "7" in page.table.item(0, 4).text()
+    assert page._selected_row() == 0  # rebuilt, and still the same row
+
+
+def test_history_lists_only_what_was_on_the_desktop(tmp_path):
+    """The parked next pick (not shown yet), superseded and failed ones used
+    to sit in the history next to what the user actually saw."""
+    from dailywallpaper.recommend.ratings import RatingsService
+
+    conn = _db(tmp_path)
+    shown = _wallpaper(conn)
+    for status in ("shortlisted", "superseded", "apply_failed"):
+        conn.execute(
+            "insert into decisions(decision_date,wallpaper_id,explore_score,"
+            "personalize_score,final_score,reason,status,created_at)"
+            " values('2026-10-19',?,0,0,0,'r',?,'x')",
+            (shown, status),
+        )
+    conn.commit()
+
+    assert [row.decision_date for row in RatingsService(conn).history()] == ["2026-10-18"]
 
 
 def test_tray_rating_entry_opens_the_dialog(qapp):
@@ -299,3 +339,49 @@ def test_shell_rating_entry_opens_the_dialog_for_the_latest(qapp, tmp_path, monk
 
     assert opened == [wid]
     shell.poll_timer.stop()
+
+
+def test_a_comment_from_the_tray_counts_against_the_budget(qapp, tmp_path, monkeypatch):
+    """The tray built its guard from the [app] section, which has no budget,
+    so the guard was always None and the classifier calls went uncounted."""
+    from datetime import datetime
+
+    from dailywallpaper.config import (
+        AppSection, BudgetSection, Config, RetentionSection, SourcesSection,
+        ToolsSection, VisionSection, WallpaperEngineSection, WallpaperSection,
+        WeatherSection,
+    )
+    from dailywallpaper.ui import rating_dialog as dialog_module
+    from dailywallpaper.ui.commands import CommandService
+    from dailywallpaper.ui.shell import UiShell
+
+    class _Clock:
+        def now(self):
+            return datetime(2026, 10, 18, 9, 0)
+
+    budgets = []
+
+    class _Dialog:
+        def __init__(self, service, wallpaper_id, parent=None, budget=None, vision=None):
+            budgets.append(budget)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(dialog_module, "RatingDialog", _Dialog)
+    conn = _db(tmp_path)
+    _wallpaper(conn)
+    cfg = Config(
+        AppSection(), SourcesSection(), VisionSection(), BudgetSection(),
+        WeatherSection(), WallpaperSection(), WallpaperEngineSection(),
+        ToolsSection(), RetentionSection(),
+    )
+    service = CommandService(conn, cfg.app, _Clock(), None, None)
+    service.full_config = cfg
+    shell = UiShell(service, None, on_quit=lambda: None)
+    try:
+        shell.open_rating()
+    finally:
+        shell.poll_timer.stop()
+
+    assert budgets and budgets[0] is not None

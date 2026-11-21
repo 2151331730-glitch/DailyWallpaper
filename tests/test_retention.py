@@ -86,8 +86,10 @@ def test_only_the_newest_wallpapers_are_kept(tmp_path):
     assert removed["wallpapers"] == 3
 
 
-def test_workshop_folders_are_capped(tmp_path):
-    """A workshop project is a folder of gigabytes, not a file."""
+def test_the_workshop_cache_is_left_to_its_owner(tmp_path):
+    """Trimming it by age here while the prefetcher refilled it by rank
+    re-downloaded the same 38 folders every day for 25 days; the prefetcher
+    holds ``workshop_max`` items itself (tests/test_steam_prefetch.py)."""
     root = tmp_path / "steam_workshop"
     for index in range(4):
         folder = root / str(index)
@@ -98,8 +100,8 @@ def test_workshop_folders_are_capped(tmp_path):
 
     removed = cleanup(tmp_path, _config(tmp_path, workshop_max=2))
 
-    assert sorted(p.name for p in root.iterdir()) == ["0", "1"]
-    assert removed["workshop"] == 2
+    assert sorted(p.name for p in root.iterdir()) == ["0", "1", "2", "3"]
+    assert "workshop" not in removed
 
 
 def test_cleanup_runs_once_a_day(tmp_path):

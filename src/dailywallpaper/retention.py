@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import time
 from pathlib import Path
 
@@ -35,9 +34,9 @@ def cleanup(data_dir: Path, cfg, conn=None, now: float | None = None) -> dict[st
     data_dir = Path(data_dir)
     now = time.time() if now is None else now
     section = cfg.retention
-    removed = {"wallpapers": 0, "cache": 0, "workshop": 0}
+    removed = {"wallpapers": 0, "cache": 0}
 
-    protected, protected_folders = _protected(conn, data_dir / "wallpapers")
+    protected = _protected(conn, data_dir / "wallpapers")
     removed["wallpapers"] = _trim_files(
         data_dir / "wallpapers", max(0, int(section.wallpapers_max)), protected,
         spent=_spent(conn, data_dir / "wallpapers") if SPENT_FIRST else frozenset(),
@@ -47,30 +46,29 @@ def cleanup(data_dir: Path, cfg, conn=None, now: float | None = None) -> dict[st
     removed["cache"] = _trim_older_than(
         data_dir / "cache", now - max(0, int(section.cache_days)) * DAY
     )
-    removed["workshop"] = _trim_folders(
-        data_dir / "steam_workshop", max(0, int(section.workshop_max)),
-        protected_folders,
-    )
+    # ``steam_workshop`` is not trimmed here: the prefetcher owns it and holds
+    # ``workshop_max`` items continuously. Cutting it back once a day by age
+    # while the prefetcher refilled it by rank re-downloaded the same 38
+    # folders every day for 25 days.
     return removed
 
 
-def _protected(conn, wallpapers: Path) -> tuple[set[str], set[str]]:
-    """Files and workshop folders that must survive regardless of the caps.
+def _protected(conn, wallpapers: Path) -> set[str]:
+    """Files that must survive regardless of the caps.
 
     The wallpaper on the desktop and the one parked for the next change are
     both beyond the caps' reach: deleting either turns a click or a boot into
     a rebuild for no reason.
     """
     files: set[str] = set()
-    folders: set[str] = set()
     if conn is None:
-        return files, folders
+        return files
 
     row = conn.execute(
         "select value from state where key='last_applied_path'"
     ).fetchone()
     if row and row[0]:
-        _protect_path(files, folders, Path(row[0]))
+        _protect_path(files, Path(row[0]))
     row = conn.execute(
         "select value from state where key=?",
         ("next_wallpaper",),
@@ -82,7 +80,7 @@ def _protected(conn, wallpapers: Path) -> tuple[set[str], set[str]]:
             payload = {}
         for field in ("apply_path", "image_path"):
             if payload.get(field):
-                _protect_path(files, folders, Path(str(payload[field])))
+                _protect_path(files, Path(str(payload[field])))
 
     try:
         rows = conn.execute(
@@ -90,22 +88,16 @@ def _protected(conn, wallpapers: Path) -> tuple[set[str], set[str]]:
             (FAVOURITE_MIN_RATING,),
         ).fetchall()
     except Exception:  # an old database without the table loses only this
-        return files, folders
+        return files
     for (wallpaper_id,) in rows:
         favourite = wallpapers / f"{int(wallpaper_id)}.jpg"
         files.add(str(favourite.resolve()))
-    return files, folders
+    return files
 
 
-def _protect_path(files: set[str], folders: set[str], path: Path) -> None:
+def _protect_path(files: set[str], path: Path) -> None:
     files.add(str(path.resolve()))
     files.add(str(path.with_suffix(".apply.jpg").resolve()))
-    # A workshop item lives inside its own folder; that whole folder is the
-    # unit the downloader and the eviction rule both work in.
-    for parent in (path.resolve(), *path.resolve().parents):
-        if parent.parent.name == "steam_workshop":
-            folders.add(parent.name)
-            break
 
 
 def _spent(conn, wallpapers: Path) -> frozenset[str]:
@@ -144,23 +136,6 @@ def _trim_files(folder: Path, limit: int, protected: set[str],
         if index < limit or str(path.resolve()) in protected:
             continue
         path.unlink(missing_ok=True)
-        removed += 1
-    return removed
-
-
-def _trim_folders(folder: Path, limit: int, protected: set[str]) -> int:
-    if not folder.is_dir():
-        return 0
-    # ``_banned`` is a marker the user set; it is never part of the rotation.
-    folders = [
-        p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("_")
-    ]
-    folders.sort(key=_mtime, reverse=True)
-    removed = 0
-    for index, path in enumerate(folders):
-        if index < limit or path.name in protected:
-            continue
-        shutil.rmtree(path, ignore_errors=True)
         removed += 1
     return removed
 

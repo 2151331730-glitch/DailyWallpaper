@@ -98,6 +98,37 @@ def fetch_weather(session: requests.Session, latitude: float, longitude: float) 
     )
 
 
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+
+
+def geocode(session, name: str) -> tuple[str, float, float] | None:
+    """(name, latitude, longitude) of a city, or None when nothing matches.
+
+    The forecast is asked by coordinates, so a city typed on the settings page
+    has to become coordinates; storing only the name changed nothing (every
+    install outside Beijing got Beijing's weather). Network errors propagate:
+    "not found" and "could not ask" need different words for the user.
+    """
+    response = session.get(
+        GEOCODE_URL,
+        params={"name": name, "count": 1, "language": "zh", "format": "json"},
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+    results = (response.json() or {}).get("results") or []
+    if not results:
+        return None
+    first = results[0]
+    try:
+        return (
+            str(first.get("name") or name),
+            float(first["latitude"]),
+            float(first["longitude"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def cached_weather(
     session, conn, latitude: float, longitude: float, cache_minutes: int,
     now=None, fetch: bool = True,

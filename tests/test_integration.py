@@ -1666,6 +1666,33 @@ def test_the_workshop_source_is_off_unless_enabled(tmp_path, monkeypatch):
     assert "WorkshopSource" not in names
 
 
+def test_saved_settings_switch_a_source_back_on_and_reload_the_key(tmp_path, monkeypatch):
+    """Filtering the old list could turn a source off but never on again, and
+    the model client kept its start-up key until the app was restarted."""
+    from dataclasses import replace
+
+    import keyring
+
+    from dailywallpaper.app import build_pipeline
+
+    key = {"value": "old-key"}
+    monkeypatch.setattr(keyring, "get_password", lambda *args, **kwargs: key["value"])
+    cfg = _config(tmp_path)
+    off = replace(cfg, sources=replace(cfg.sources, wallhaven_enabled=False))
+    conn = connect(Path(cfg.app.data_dir) / "app.db")
+    migrate(conn)
+    pipeline = build_pipeline(off, conn)
+    assert "WallhavenSource" not in [type(s).__name__ for s in pipeline.sources]
+    before = pipeline.vision.provider
+
+    key["value"] = "new-key"
+    pipeline.apply_config(cfg)
+
+    assert "WallhavenSource" in [type(s).__name__ for s in pipeline.sources]
+    assert pipeline.vision.provider is not before
+    assert pipeline.vision.provider.client.api_key == "new-key"
+
+
 def test_a_dry_run_records_a_shortlist_not_an_apply(tmp_path):
     clock = Clock(datetime(2026, 10, 18, 9, 0))
     cfg, conn, pipeline, budget = _pipeline(tmp_path, ImageSession(), Provider([_scores(90, 10)]), clock)

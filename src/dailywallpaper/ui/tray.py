@@ -86,7 +86,7 @@ def _icon(colour: str) -> QIcon:
 
 class TrayIcon(QSystemTrayIcon):
     def __init__(self, service, on_open, on_quit, parent=None, on_rate=None,
-                 wallpapers_dir=None):
+                 wallpapers_dir=None, on_settings=None):
         super().__init__(_icon(STATE_COLOURS["idle"]), parent)
         self.wallpapers_dir = wallpapers_dir
         self.setToolTip(f"{identity.title()} · {STATE_LABELS['idle']}")
@@ -130,7 +130,10 @@ class TrayIcon(QSystemTrayIcon):
         self.pause_action.triggered.connect(self._pause_or_resume)
 
         self.settings_action = QAction("设置", self.menu)
-        self.settings_action.triggered.connect(lambda: self.on_open())
+        # It used to open the window on whatever tab was last shown.
+        self.settings_action.triggered.connect(
+            lambda: (on_settings or self.on_open)()
+        )
         self.folder_action = QAction("打开壁纸文件夹", self.menu)
         self.folder_action.triggered.connect(self._open_folder)
         self.support_action = QAction("支持作者", self.menu)

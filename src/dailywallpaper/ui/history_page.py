@@ -29,6 +29,9 @@ class HistoryPage(QWidget):
         self.on_rate = on_rate
         self.row_count = 0
         self._wallpaper_ids: list[int] = []
+        # What the table shows now, and the scaled thumbnails by path.
+        self._rows = None
+        self._thumbs: dict[str, QPixmap] = {}
 
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
@@ -59,9 +62,27 @@ class HistoryPage(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
+        """Rebuild the table, but only when what it shows has changed.
+
+        The window calls this every 30 s while the tab is open. Rebuilding
+        decoded ninety wallpapers on the UI thread each time (~0.8 s of frozen
+        window, measured 2026-11-21) and cleared the selection, so a row
+        picked for "评分 / 改评分" could be deselected under the cursor.
+        """
         rows = self.ratings.history()
+        if rows == self._rows:
+            return
+        selected = self._selected_row()
+        keep = (
+            self._wallpaper_ids[selected]
+            if 0 <= selected < len(self._wallpaper_ids)
+            else None
+        )
+        self._rows = rows
         self.row_count = len(rows)
         self._wallpaper_ids = [row.wallpaper_id for row in rows]
+        shown = {row.local_path for row in rows}
+        self._thumbs = {p: pix for p, pix in self._thumbs.items() if p in shown}
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             self.table.setRowHeight(index, THUMB)
@@ -73,6 +94,8 @@ class HistoryPage(QWidget):
                 index, 4, QTableWidgetItem(rating_text(row.rating))
             )
         self.table.clearSelection()
+        if keep in self._wallpaper_ids:
+            self.table.selectRow(self._wallpaper_ids.index(keep))
         self._update_rate_button()
 
     def _selected_row(self) -> int:
@@ -97,15 +120,16 @@ class HistoryPage(QWidget):
             return
         self.on_rate(self._wallpaper_ids[row])
 
-    @staticmethod
-    def _thumb(path: str) -> QLabel:
+    def _thumb(self, path: str) -> QLabel:
         label = QLabel()
         if not path:
             return label
-        pixmap = QPixmap(path)
-        if pixmap.isNull():
-            return label
-        label.setPixmap(
-            pixmap.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatio)
-        )
+        pixmap = self._thumbs.get(path)
+        if pixmap is None:
+            pixmap = QPixmap(path)
+            if pixmap.isNull():
+                return label
+            pixmap = pixmap.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatio)
+            self._thumbs[path] = pixmap
+        label.setPixmap(pixmap)
         return label

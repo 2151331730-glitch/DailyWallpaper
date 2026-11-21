@@ -280,9 +280,38 @@ class SettingsPage(QWidget):
                 bing_enabled=self.bing_check.isChecked(),
                 proxy=self.proxy_edit.text().strip(),
             ),
-            weather=replace(self.config.weather, city=self.city_edit.text().strip()),
+            weather=self._weather_for(self.city_edit.text().strip()),
             budget=replace(self.config.budget, monthly_cny=budget),
         )
+
+    def _weather_for(self, city: str):
+        """The weather section for ``city``: its coordinates, not just its name.
+
+        Only the name used to be saved while the forecast kept asking for the
+        old latitude/longitude. A city that cannot be looked up leaves the
+        weather where it was, and the save says so (``_city_note``).
+        """
+        current = self.config.weather
+        self._city_note = ""
+        if not city or city == current.city:
+            return current
+        import requests
+
+        from dailywallpaper.recommend.weather import geocode
+
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            found = geocode(session, city)
+        except Exception as exc:
+            logger.warning(f"city lookup failed: {exc}")
+            self._city_note = f"；查不到「{city}」的位置（网络不通），天气仍按{current.city}"
+            return current
+        if found is None:
+            self._city_note = f"；没有叫「{city}」的城市，天气仍按{current.city}"
+            return current
+        name, latitude, longitude = found
+        return replace(current, city=name, latitude=latitude, longitude=longitude)
 
     def _apply_autostart(self, wanted: bool) -> None:
         try:
@@ -342,7 +371,8 @@ class SettingsPage(QWidget):
         self._store_steam_key()
         self._apply_autostart(updated.app.start_with_windows)
         self.config = updated
-        self.status.setText("已保存")
+        self.city_edit.setText(updated.weather.city)
+        self.status.setText("已保存" + getattr(self, "_city_note", ""))
         if self.on_saved is not None:
             self.on_saved(updated)
         return True

@@ -158,6 +158,39 @@ def test_settings_action_opens_the_window(qapp):
     assert opened == [1]
 
 
+def test_the_tray_settings_entry_lands_on_the_settings_tab(qapp, tmp_path):
+    from dailywallpaper.db import connect, migrate
+    from dailywallpaper.ui.commands import CommandService
+    from dailywallpaper.ui.shell import UiShell
+
+    cfg, path = _config_file(tmp_path)
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+
+    class _Clock:
+        def now(self):
+            from datetime import datetime
+
+            return datetime(2026, 11, 21, 12, 0)
+
+    service = CommandService(conn, cfg.app, _Clock(), None, None)
+    service.full_config = cfg
+    service.config_path = path
+    shell = UiShell(service, None, on_quit=lambda: None)
+    try:
+        shell.tray.settings_action.trigger()
+        assert shell.window.tabs.currentWidget() is shell.window.settings
+
+        from dataclasses import replace
+
+        shell._settings_saved(replace(cfg, budget=replace(cfg.budget, monthly_cny=25.0)))
+        assert shell.window.cost.budget_cny == 25.0
+        assert shell.window.config.budget.monthly_cny == 25.0
+    finally:
+        shell.poll_timer.stop()
+        shell.window.hide()
+
+
 def test_main_window_shows_the_latest_decision(qapp, tmp_path):
     from dailywallpaper.db import connect, migrate
     from dailywallpaper.ui.main_window import MainWindow
@@ -1059,6 +1092,37 @@ def test_settings_page_rejects_an_invalid_time(qapp, tmp_path):
 
     assert page.save() is False
     assert load_config(path).app.daily_time == "08:30"
+
+
+def test_a_new_weather_city_brings_its_coordinates(qapp, tmp_path, monkeypatch):
+    """Only the name used to be saved; the forecast kept asking for Beijing."""
+    from dailywallpaper.config import load_config
+    from dailywallpaper.recommend import weather
+    from dailywallpaper.ui.settings_page import SettingsPage
+
+    asked = []
+
+    def fake_geocode(session, name):
+        asked.append(name)
+        return {"上海": ("上海", 31.22222, 121.45806)}.get(name)
+
+    monkeypatch.setattr(weather, "geocode", fake_geocode)
+    cfg, path = _config_file(tmp_path)
+    page = SettingsPage(cfg, path, autostart=_RecordingAutostart())
+
+    page.city_edit.setText("上海")
+    assert page.save() is True
+    saved = load_config(path).weather
+    assert (saved.city, saved.latitude, saved.longitude) == ("上海", 31.22222, 121.45806)
+
+    page.city_edit.setText("不存在市")
+    assert page.save() is True
+    assert load_config(path).weather.city == "上海"  # unchanged, and said so
+    assert "不存在市" in page.status.text()
+
+    page.daily_time_edit.setText("07:00")
+    page.save()
+    assert asked == ["上海", "不存在市"]  # an unchanged city is not looked up
 
 
 def test_settings_page_toggles_a_source(qapp, tmp_path):

@@ -3,7 +3,8 @@
 
 The daily tick must never wait for a download, so remote candidates only enter
 the shortlist once their ``project.json`` exists locally. This job runs on its
-own daemon thread and quietly fills that cache.
+own daemon thread and is the only owner of that cache: it holds the best
+``[retention] workshop_max`` items and nothing else.
 """
 from __future__ import annotations
 
@@ -22,7 +23,6 @@ from dailywallpaper.constants import BANNED_MAX_RATING
 
 APP_ID = 431960
 INTERVAL_SECONDS = 900
-CANDIDATE_WINDOW = 50
 # Retry spacing for one broken item: 30 min, 1 h, 2 h, 4 h, 8 h, then weekly.
 # A fixed 30-minute retry meant the same dead item re-ran -- and stalled the
 # pass behind a 30-minute steamcmd timeout -- every half hour, forever.
@@ -35,12 +35,14 @@ FAILURE_ABANDONED_RETRY_SECONDS = 7 * 24 * 60 * 60
 class Prefetcher:
     def __init__(self, conn_factory, download_root: Path, steamcmd, account: str,
                  top_n: int = 2, max_cache_gb: float = 3.0, staging: Path | None = None,
-                 sleep=time.sleep, interval: int = INTERVAL_SECONDS):
+                 sleep=time.sleep, interval: int = INTERVAL_SECONDS, keep: int = 12):
         self.conn_factory = conn_factory
         self.download_root = Path(download_root)
         self.steamcmd = steamcmd
         self.account = account
+        # Downloads per pass, and how many items the cache holds at all.
         self.top_n = top_n
+        self.keep = max(0, int(keep))
         self.max_cache_gb = max_cache_gb
         self.staging = Path(staging) if staging else self.download_root / "_steamcmd"
         self.sleep = sleep
@@ -53,11 +55,11 @@ class Prefetcher:
 
         conn = self.conn_factory()
         try:
-            # Nor anything a gate has turned down: it can never be shown, and
-            # each one is a scene of up to hundreds of MB that held a download
-            # slot (2026-11-21: six of the first nine Ronaldo items fetched
-            # had already failed on quality or text). Same live-rejection test
-            # as the disk rebuild.
+            # Nor anything a gate has turned down or that was already shown:
+            # neither can be picked again, and each is a scene of up to
+            # hundreds of MB holding a place (2026-11-21: six of the first nine
+            # Ronaldo items fetched had already failed on quality or text).
+            # Same tests as the disk rebuild.
             rows = conn.execute(
                 """
                 select w.source_id, w.file_url, w.title, w.tags_json,
@@ -76,6 +78,10 @@ class Prefetcher:
                     select 1 from rejections j
                     where j.wallpaper_id = w.id and j.created_at > ?
                       and (j.reason not like ? or j.reason like ?)
+                  )
+                  and not exists (
+                    select 1 from decisions d
+                    where d.wallpaper_id = w.id and d.status = 'applied'
                   )
                 group by w.id
                 order by quality desc
@@ -100,24 +106,33 @@ class Prefetcher:
                 key=lambda row: not matches_search(
                     terms, row["title"], row["tags_json"], row["subject"]
                 ),
-            )[:CANDIDATE_WINDOW]
-            # The items we would prefetch next must survive eviction, or the
-            # cache thrashes: best-ranked is downloaded first, then evicted
-            # as the oldest, then downloaded again.
-            # Protect exactly what we would prefetch; a wider window cannot
-            # fit in max_cache_gb and would just be evicted again.
-            protected = {str(row["source_id"]) for row in rows[: max(1, self.top_n)]}
+            )
+            # The cache is the best ``keep`` items, no more. It used to fill
+            # up to a size limit here and be cut back to a count once a day by
+            # retention: two owners, two rules, so every morning retention
+            # deleted 38 folders and this thread fetched the same 38 again --
+            # each of the top six items 25 times in 25 days, 4-5 GB a day
+            # through the proxy. Now a download happens only when an item
+            # enters the top, and the one it displaces is the one that goes.
+            keep = []
+            for row in rows:
+                if len(keep) >= self.keep:
+                    break
+                file_id = str(row["source_id"])
+                if not Path(row["file_url"]).is_file() and self._recently_failed(
+                    conn, file_id
+                ):
+                    continue  # a broken item must not hold a place
+                keep.append(row)
             downloaded = []
             # Downloading into a full cache only makes the next eviction
             # delete the same item again.
             room = self._cache_bytes() < self._limit_bytes()
-            for row in rows:
+            for row in keep:
                 if len(downloaded) >= self.top_n or not room:
                     break
                 file_id = str(row["source_id"])
                 if Path(row["file_url"]).is_file():
-                    continue
-                if self._recently_failed(conn, file_id):
                     continue
                 try:
                     project = self.steamcmd.download_item(
@@ -132,7 +147,7 @@ class Prefetcher:
                     # cost the rest of the pass.
                     self._mark_failure(conn, file_id)
                     logger.warning(f"steam workshop prefetch {file_id} failed: {exc}")
-            self._evict(conn, protected)
+            self._evict(conn, {str(row["source_id"]) for row in keep})
             return downloaded
         finally:
             conn.close()
@@ -221,29 +236,41 @@ class Prefetcher:
         conn.execute("delete from state where key=?", (f"steam_failed_{file_id}",))
         conn.commit()
 
-    def _evict(self, conn, protected_ids=()) -> None:
-        """Keep the cache under max_cache_gb, newest items first."""
+    def _evict(self, conn, wanted) -> None:
+        """Delete every downloaded item outside ``wanted``.
+
+        The wallpaper on the desktop and the one parked for the next change
+        stay whatever their rank: deleting either breaks what the user sees
+        or the next click. ``_``-folders (staging, the user's ``_banned``) are
+        not items.
+        """
         if not self.download_root.is_dir():
             return
-        limit = self._limit_bytes()
-        entries = []
+        keep = set(wanted) | self._in_use(conn)
         for folder in self.download_root.iterdir():
-            if not folder.is_dir() or folder == self.staging:
+            if not folder.is_dir() or folder.name.startswith("_") or folder == self.staging:
                 continue
-            size = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
-            entries.append((folder.stat().st_mtime, size, folder))
-        total = sum(size for _, size, _ in entries)
-        if total <= limit:
-            return
-        protected = self._applied_folder(conn)
-        for _, size, folder in sorted(entries):
-            if total <= limit:
-                break
-            if folder == protected or folder.name in protected_ids:
+            if folder.name in keep:
                 continue
             shutil.rmtree(folder, ignore_errors=True)
-            total -= size
             logger.info(f"steam workshop cache evicted: {folder.name}")
+
+    def _in_use(self, conn) -> set[str]:
+        names = set()
+        applied = self._applied_folder(conn)
+        if applied is not None:
+            names.add(applied.name)
+        row = conn.execute(
+            "select value from state where key='next_wallpaper'"
+        ).fetchone()
+        if row and row[0]:
+            try:
+                parked = json.loads(row[0]).get("apply_path") or ""
+            except (TypeError, ValueError, AttributeError):
+                parked = ""
+            if parked:
+                names.add(Path(parked).parent.name)
+        return names
 
     def _applied_folder(self, conn) -> Path | None:
         row = conn.execute(
@@ -325,6 +352,7 @@ def build_prefetcher(cfg, conn_factory):
         account=section.steam_account,
         top_n=section.prefetch_top_n,
         max_cache_gb=section.max_cache_gb,
+        keep=cfg.retention.workshop_max,
     )
 
 

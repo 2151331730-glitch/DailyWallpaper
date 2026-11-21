@@ -37,10 +37,13 @@ def _intent_text(intent: dict) -> str:
         return f"偏好：{want} " + "、".join(tags)
     return f"评语：{intent.get('comment') or ''}"
 
+# "Applied" only: the newest row is usually the parked next pick, which is
+# not on the desktop yet.
 LATEST_SQL = """
 select d.id, w.title, w.source, w.local_path, d.explore_score, d.personalize_score,
        d.final_score, d.reason
 from decisions d join wallpapers w on w.id = d.wallpaper_id
+where d.status = 'applied'
 order by d.id desc limit 1
 """
 
@@ -175,7 +178,8 @@ class MainWindow(QWidget):
             if found is not None:
                 return int(found)
         row = self.conn.execute(
-            "select wallpaper_id from decisions order by id desc limit 1"
+            "select wallpaper_id from decisions where status='applied'"
+            " order by id desc limit 1"
         ).fetchone()
         return None if row is None else int(row["wallpaper_id"])
 

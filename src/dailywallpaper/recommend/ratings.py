@@ -17,13 +17,16 @@ COMMENT_MAX = 200
 def rating_text(rating: int | None) -> str:
     return "未评分" if rating is None else f"{rating} / 10"
 
+# What was on the desktop. Every decision row used to be listed, so the top
+# entry was usually the *parked* next wallpaper -- not shown yet -- next to
+# superseded and failed picks the user never saw, all one click from "评分".
 HISTORY_SQL = """
 select d.wallpaper_id, w.title, w.local_path, d.decision_date, d.final_score,
        r.rating, r.comment
 from decisions d
 join wallpapers w on w.id = d.wallpaper_id
 left join ratings r on r.wallpaper_id = d.wallpaper_id
-where d.decision_date >= ?
+where d.decision_date >= ? and d.status = 'applied'
 order by d.decision_date desc, d.id desc
 limit ?
 """

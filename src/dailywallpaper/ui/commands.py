@@ -131,8 +131,11 @@ class CommandService:
         ).fetchone()
         if row is not None:
             return int(row[0])
+        # Not the newest decision of any kind: that is usually the parked
+        # next pick, which is not on the desktop yet.
         row = self.conn.execute(
-            "select wallpaper_id from decisions order by id desc limit 1"
+            "select wallpaper_id from decisions where status='applied'"
+            " order by id desc limit 1"
         ).fetchone()
         return None if row is None else int(row[0])
 

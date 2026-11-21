@@ -283,23 +283,21 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
     def apply_config(self, cfg) -> None:
         """Pick up settings saved while the app is running.
 
-        The time window and city read ``self.cfg`` directly; the budget guard
-        and the enabled-source list are objects, so they are updated here.
+        The time window and the weather read ``self.cfg`` directly. What was
+        built from the config is rebuilt from it: filtering the old source
+        list could switch a source off but never back on, and the model
+        client kept the key it started with -- the very key the first-run
+        hint sends a user to the settings page to replace.
         """
         self.cfg = cfg
         if self.budget is not None:
             self.budget.monthly_cny = cfg.budget.monthly_cny
             self.budget.warn_ratio = cfg.budget.warn_ratio
-        enabled = {
-            "WallhavenSource": cfg.sources.wallhaven_enabled,
-            "BingSource": cfg.sources.bing_enabled,
-            "WorkshopSource": cfg.sources.we_workshop_enabled,
-        }
-        self.sources = [
-            source
-            for source in self.sources
-            if enabled.get(type(source).__name__, True)
-        ]
+        self.sources = build_sources(cfg, self.session)
+        try:
+            self.vision.provider = vision_provider(cfg)
+        except Exception as exc:  # no key stored: keep the client there is
+            logger.warning(f"model key not reloaded: {exc}")
 
     def invalidate(self, now) -> None:
         """Forget today's pool: the user's intents changed.
@@ -659,11 +657,12 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             self._prepared_on = prepared_key
             self.conn.commit()
 
-def build_pipeline(cfg, conn):
-    for name in (cfg.vision.screen_model, cfg.vision.review_model):
-        if name not in cfg.vision.pricing:
-            raise ValueError(f"[vision.pricing.{name!r}] is missing from the config")
-    session = configure_session(cfg)
+def build_sources(cfg, session) -> list:
+    """The sources ``cfg`` turns on, built from scratch.
+
+    Also what a saved settings page is applied with (``apply_config``), so a
+    source switched back on -- or a Steam key pasted in -- is live at once.
+    """
     sources = []
     if cfg.sources.wallhaven_enabled:
         sources.append(WallhavenSource(session))
@@ -698,23 +697,37 @@ def build_pipeline(cfg, conn):
                 days=cfg.steam_workshop.days,
                 per_page=cfg.steam_workshop.per_page,
             ))
+    return sources
+
+
+def vision_provider(cfg):
+    """The model client, with the key the credential manager holds *now*."""
     api_key = keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
     if not api_key:
         raise RuntimeError(
             f"{cfg.vision.provider} key missing; run scripts/set_key.py"
         )
+    return OpenAIVision(
+        api_key,
+        max_output_tokens=cfg.vision.max_output_tokens,
+        temperature=cfg.vision.temperature,
+        base_url=resolve_base_url(cfg.vision.provider, cfg.vision.base_url),
+        thinking=cfg.vision.thinking,
+        provider_name=cfg.vision.provider,
+    )
+
+
+def build_pipeline(cfg, conn):
+    for name in (cfg.vision.screen_model, cfg.vision.review_model):
+        if name not in cfg.vision.pricing:
+            raise ValueError(f"[vision.pricing.{name!r}] is missing from the config")
+    session = configure_session(cfg)
+    sources = build_sources(cfg, session)
     budget = BudgetGuard(
         conn, cfg.budget.monthly_cny, cfg.budget.warn_ratio, SystemClock()
     )
     vision = VisionClient(
-        provider=OpenAIVision(
-            api_key,
-            max_output_tokens=cfg.vision.max_output_tokens,
-            temperature=cfg.vision.temperature,
-            base_url=resolve_base_url(cfg.vision.provider, cfg.vision.base_url),
-            thinking=cfg.vision.thinking,
-            provider_name=cfg.vision.provider,
-        ),
+        provider=vision_provider(cfg),
         conn=conn,
         pricing=cfg.vision.pricing,
         budget=budget,
