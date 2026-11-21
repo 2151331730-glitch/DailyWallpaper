@@ -93,6 +93,27 @@ def test_what_the_user_searched_for_is_downloaded_first(tmp_path):
     assert downloaded == ["333", "222"]
 
 
+def test_an_item_a_gate_turned_down_is_not_downloaded(tmp_path):
+    from datetime import datetime
+
+    from dailywallpaper.analysis.prompts import PROMPT_VERSION
+
+    conn = _conn(tmp_path)
+    root = tmp_path / "steam_workshop"
+    _remote(conn, "111", 95, root)
+    _remote(conn, "222", 70, root)
+    wid = conn.execute("select id from wallpapers where source_id='111'").fetchone()[0]
+    conn.execute(
+        "insert into rejections(wallpaper_id,reason,created_at) values(?,?,?)",
+        (wid, f"gate@{PROMPT_VERSION}: text_overlay",
+         datetime.now().strftime("%Y-%m-%dT%H:%M:%S")),
+    )
+    conn.commit()
+    fake = FakeSteamCmd(root)
+
+    assert _prefetcher(tmp_path, fake, top_n=2).run_once() == ["222"]
+
+
 def test_the_best_missing_item_is_downloaded(tmp_path):
     conn = _conn(tmp_path)
     root = tmp_path / "steam_workshop"

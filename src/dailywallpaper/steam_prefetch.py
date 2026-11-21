@@ -48,8 +48,16 @@ class Prefetcher:
 
     # -- one pass ------------------------------------------------------
     def run_once(self) -> list[str]:
+        from dailywallpaper.analysis.prompts import PROMPT_VERSION
+        from dailywallpaper.pipeline.materialize import GATE_PREFIX, rejection_cutoff
+
         conn = self.conn_factory()
         try:
+            # Nor anything a gate has turned down: it can never be shown, and
+            # each one is a scene of up to hundreds of MB that held a download
+            # slot (2026-11-21: six of the first nine Ronaldo items fetched
+            # had already failed on quality or text). Same live-rejection test
+            # as the disk rebuild.
             rows = conn.execute(
                 """
                 select w.source_id, w.file_url, w.title, w.tags_json,
@@ -64,10 +72,20 @@ class Prefetcher:
                     select 1 from ratings r
                     where r.wallpaper_id = w.id and r.rating <= ?
                   )
+                  and not exists (
+                    select 1 from rejections j
+                    where j.wallpaper_id = w.id and j.created_at > ?
+                      and (j.reason not like ? or j.reason like ?)
+                  )
                 group by w.id
                 order by quality desc
                 """,
-                (BANNED_MAX_RATING,),
+                (
+                    BANNED_MAX_RATING,
+                    rejection_cutoff(),
+                    f"{GATE_PREFIX}%",
+                    f"{GATE_PREFIX}{PROMPT_VERSION}:%",
+                ),
             ).fetchall()
             # A workshop item only becomes a candidate once it is downloaded,
             # so what the user searched for goes first (same test as the
