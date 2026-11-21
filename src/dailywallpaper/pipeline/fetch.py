@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 from dailywallpaper.analysis.prompts import PROMPT_VERSION
@@ -74,7 +75,9 @@ class FetchMixin:
             # every Wallhaven hit.
             found.extend(interleave(batches)[:per_query])
         # Never more than the agreed share, even if both sources over-deliver.
-        found = found[:target_total]
+        # Marked as hits: a Wallhaven result is titled with its id, and the
+        # model may describe Ronaldo as "a footballer in a white kit".
+        found = [replace(candidate, search_hit=True) for candidate in found[:target_total]]
         if found:
             logger.info(f"search intents: {len(found)} candidate(s) fetched")
         return found

@@ -155,15 +155,20 @@ def test_search_intents_go_to_sources_that_can_search(tmp_path):
     pipeline.cfg = SimpleNamespace(app=SimpleNamespace(max_analyses_per_day=40))
     calls = []
 
+    def _found(source):
+        from dailywallpaper.sources.base import Candidate
+
+        return Candidate(source, "1", "t", "", "", "", "image", 0, 0, 0, [], {})
+
     class SteamWorkshopSource:
         def fetch(self, limit=None, query=None):
             calls.append(("steam", query, limit))
-            return ["steam-item"]
+            return [_found("steam_workshop")]
 
     class WallhavenSource:
         def fetch(self, limit=None, query=None, max_pages=None):
             calls.append(("wallhaven", query, limit, max_pages))
-            return ["wallhaven-item"]
+            return [_found("wallhaven")]
 
     class BingSource:
         def fetch(self, limit=None):
@@ -182,6 +187,40 @@ def test_search_intents_go_to_sources_that_can_search(tmp_path):
     assert ("wallhaven", "cristiano ronaldo", 20, 1) in calls
     assert all(call[0] != "bing" for call in calls)
     assert len(found) == 2
+    assert all(candidate.search_hit for candidate in found)
+
+
+def test_a_search_hit_is_named_by_the_whole_query_not_a_character(tmp_path):
+    conn = _db(tmp_path)
+    intents.store(conn, _search_intent(query_zh="c罗"), None, "想看c罗")
+    terms = intents.search_terms(conn)
+
+    assert intents.matches_search(terms, "锻_C罗")
+    assert intents.matches_search(terms, "4k8n1x", "Cristiano Ronaldo celebrating")
+    # What Steam's trend listing returned for "c罗" on 2026-11-21.
+    for title in ("cherrycandy玛丽罗斯", "罗小黑派对", "斗罗大陆-比比东", "Forward Air Base"):
+        assert not intents.matches_search(terms, title)
+    assert not intents.matches_search([], "C罗")
+
+
+def test_searched_for_pictures_take_every_other_place():
+    from pathlib import Path
+
+    from dailywallpaper.models import Decision
+
+    def decision(wid, final, hit=False):
+        return Decision(
+            wallpaper_id=wid, image_path=Path("x"), scores=SimpleNamespace(quality=80),
+            explore=0, personalize=0, final=final, reason="", search_hit=hit,
+        )
+
+    ordered = RealPipeline._order(
+        [decision(1, 70), decision(2, 60), decision(3, 44.5, hit=True),
+         decision(4, 44.2, hit=True), decision(5, 50)],
+        datetime(2026, 11, 21, 12, 0),
+    )
+
+    assert [d.wallpaper_id for d in ordered] == [3, 1, 4, 2, 5]
 
 
 def test_validate_tolerates_string_numbers():

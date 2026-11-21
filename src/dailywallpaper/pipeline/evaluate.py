@@ -166,6 +166,9 @@ class EvaluateMixin:
     def _evaluate(self, candidates, data_dir, profile, recent, weather_code,
                   weather_text, recent_hashes, counters, hour=None) -> list[Decision]:
         """Screen and score one group of candidates; returns that group."""
+        from dailywallpaper.recommend.intents import matches_search, search_terms
+
+        terms = search_terms(self.conn)
         found: list[Decision] = []
         for candidate in candidates:
             wallpaper_id = None
@@ -331,7 +334,19 @@ class EvaluateMixin:
                                 " after the provider failed"
                             )
                             record = stale
+                # Fetched for a search, or named as its subject -- the second
+                # is what still recognises it in a rebuild from disk.
+                hit = candidate.search_hit or matches_search(
+                    terms, candidate.title, record.scores.subject
+                )
                 gate_reasons = hard_gate(record.scores)
+                if hit:
+                    # "Template" is a verdict on taste, and the user overrode
+                    # it by asking for the subject: a star's photo is always a
+                    # template to this rubric, which is how three of the five
+                    # Ronaldo pictures found on 2026-10-29 were gated out.
+                    # Quality, watermark, text and NSFW still apply.
+                    gate_reasons = [r for r in gate_reasons if r != "formulaic"]
                 if gate_reasons:
                     # Only a verdict from the current rubric is worth keeping:
                     # the provider-failure branch above may have fallen back
@@ -381,6 +396,7 @@ class EvaluateMixin:
                         media_type=candidate.media_type,
                         calibrated=contact_sheet,
                         title=candidate.title,
+                        search_hit=hit,
                     )
                 )
             except Exception as exc:
@@ -434,7 +450,10 @@ class EvaluateMixin:
             except Exception as exc:
                 logger.warning(f"review failed for {decision.wallpaper_id}: {exc}")
                 break
-            if hard_gate(record.scores):
+            reasons = hard_gate(record.scores)
+            if decision.search_hit:  # same exemption as the screening pass
+                reasons = [r for r in reasons if r != "formulaic"]
+            if reasons:
                 rejected.add(decision.wallpaper_id)
                 continue
             fit = self._desktop_fit(decision.image_path)

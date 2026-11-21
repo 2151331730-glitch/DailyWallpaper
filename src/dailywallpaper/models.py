@@ -36,3 +36,6 @@ class Decision:
     # pass re-scores the same decision -- without this the named words found in
     # the title were dropped on the second pass and the penalty vanished.
     title: str = ""
+    # What the user asked to see ("想看c罗"): ranked on its own lane instead
+    # of against the taste model, see RealPipeline._order.
+    search_hit: bool = False

@@ -428,23 +428,30 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         )
         ready = self._ready(decisions)
         floor = float(getattr(self.cfg.wallpaper, "min_score", 0.0) or 0.0)
-        qualified = [decision for decision in ready if decision.final >= floor]
-        if not qualified and ready:
+        # What the user asked to see is not held to the taste floor: against
+        # the taste model a search hit loses by construction -- the Ronaldo
+        # pictures found on 2026-10-29 scored 44.2-44.7 under a 45 floor and
+        # never reached the desktop in three weeks of "想看c罗".
+        hits = [decision for decision in ready if decision.search_hit]
+        rest = [decision for decision in ready if not decision.search_hit]
+        qualified = [decision for decision in rest if decision.final >= floor]
+        if not qualified and not hits and rest:
             # Nothing cleared the bar. An empty desktop is worse than a
             # mediocre wallpaper, so the best of them still goes on -- but say
             # so, because it means the floor is set above this pool.
-            best = max(decision.final for decision in ready)
+            best = max(decision.final for decision in rest)
             logger.info(
                 "media plan: nothing at or above %.0f; best is %.1f, using it",
                 floor,
                 best,
             )
-            qualified = ready
-        self.shortlist = rank(qualified, now.date().isoformat())
+            qualified = rest
+        self.shortlist = self._order(hits + qualified, now)
         logger.info(
-            "media plan: %d candidate(s) at or above %.0f",
+            "media plan: %d candidate(s) at or above %.0f, %d of them searched for",
             len(self.shortlist),
             floor,
+            len(hits),
         )
         # The review pass only adds information when it uses a different
         # model: with the same one every call is a cache hit on the screening
@@ -456,7 +463,22 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             and self.cfg.vision.review_model != self.cfg.vision.screen_model
         ):
             self._review_top(profile, recent, weather_code, hour=now.hour)
-            self.shortlist = rank(self.shortlist, now.date().isoformat())
+            self.shortlist = self._order(self.shortlist, now)
+
+    @staticmethod
+    def _order(decisions, now) -> list:
+        """Rank, then give searched-for pictures every other place.
+
+        A single search was meant to be half of what the user sees ("one
+        search takes half the pool"), so the queue alternates: the best hit,
+        the best of the rest, the next hit... Once the hits run out the rest
+        follows in plain score order.
+        """
+        day = now.date().isoformat()
+        return interleave([
+            rank([d for d in decisions if d.search_hit], day),
+            rank([d for d in decisions if not d.search_hit], day),
+        ])
 
     def prepare(self, now, force: bool = False, dry_run: bool = False) -> None:
         # A dry run must not consume the day's one prepare: its shortlist

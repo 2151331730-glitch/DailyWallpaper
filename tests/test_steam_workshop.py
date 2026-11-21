@@ -111,6 +111,44 @@ def test_query_asks_for_wallpaper_engine_items(tmp_path):
     assert call["per_page"] == 5
 
 
+def test_a_search_is_ranked_by_relevance_not_by_this_month_s_trend(tmp_path):
+    """Trending-in-30-days only filters by the text, and Steam splits Chinese
+    into characters: "c罗" came back as 玛丽罗斯 and 罗小黑派对 (2026-11-21)."""
+    client = FakeClient([])
+    source = SteamWorkshopSource(client, tmp_path, query_type=3, days=30)
+
+    source.fetch(query="c罗")
+    source.fetch()
+
+    assert client.calls[0]["query_type"] == 11
+    assert client.calls[0]["search_text"] == "c罗"
+    assert client.calls[1]["query_type"] == 3
+
+
+def test_the_browse_page_searches_by_relevance_too():
+    from dailywallpaper.sources.steam_workshop import SteamWorkshopClient
+
+    class _Page:
+        text = BROWSE_FIXTURE
+
+        def raise_for_status(self):
+            return None
+
+    calls = []
+
+    class _PageSession:
+        def get(self, url, params=None, timeout=None):
+            calls.append(params)
+            return _Page()
+
+    client = SteamWorkshopClient("KEY", _PageSession())
+    client.browse(search_text="c罗")
+    client.browse()
+
+    assert calls[0]["browsesort"] == "textsearch" and "days" not in calls[0]
+    assert calls[1]["browsesort"] == "trend" and calls[1]["days"] == 30
+
+
 def test_client_parses_publishedfiledetails():
     session = _Session({"response": {"publishedfiledetails": [_item()]}})
 

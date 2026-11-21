@@ -1875,6 +1875,40 @@ def test_prepare_stops_when_asked_so_a_manual_click_is_not_stuck(tmp_path):
     assert provider.calls == 1
 
 
+def test_a_searched_for_subject_reaches_the_head_of_the_queue(tmp_path):
+    """Three weeks of "想看c罗" and not one Ronaldo on the desktop.
+
+    The model calls a star's photo a template (formulaic 72-78) and the taste
+    profile scores it in the mid-40s, so a search hit was either gated out or
+    left under the floor while forty ordinary pictures cleared it.
+    """
+    from dataclasses import replace as dreplace
+
+    from dailywallpaper.recommend import intents
+
+    clock = Clock(datetime(2026, 10, 29, 9, 0))
+    ronaldo = dreplace(
+        _scores(80, 78), creativity=20, novelty=15,
+        subject="Cristiano Ronaldo celebrating in a Real Madrid kit",
+    )
+    provider = Provider([ronaldo, _scores(90, 10), _scores(90, 10)])
+    cfg, conn, pipeline, budget = _pipeline(tmp_path, ImageSession(), provider, clock)
+    intents.store(
+        conn,
+        {"kind": "search", "polarity": 1, "tags": [], "query_zh": "c罗",
+         "query_en": "Cristiano Ronaldo", "confidence": 0.9},
+        None, "想看c罗",
+    )
+
+    pipeline.prepare(clock.now())
+
+    assert len(pipeline.shortlist) == 3
+    head = pipeline.shortlist[0]
+    assert head.search_hit is True
+    assert "Ronaldo" in head.scores.subject
+    assert conn.execute("select count(*) from rejections").fetchone()[0] == 0
+
+
 def test_an_interrupted_prepare_does_not_close_the_day(tmp_path):
     """2026-11-10 09:27: a click 3 s into the boot pass ended the day's fetch.
 

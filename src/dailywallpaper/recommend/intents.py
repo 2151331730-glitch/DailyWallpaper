@@ -297,6 +297,29 @@ def preference_terms(conn) -> tuple[list[str], list[str], list[str]]:
     return boost, avoid, soft
 
 
+def search_terms(conn) -> list[str]:
+    """The search texts that mark a picture as one the user asked to see.
+
+    Whole queries only, in both spellings: "c罗" and "cristiano ronaldo".
+    Single words or characters would count 斗罗大陆 as a hit.
+    """
+    terms: list[str] = []
+    for item in search_queries(conn):
+        for text in (item.get("query_zh"), item.get("query_en")):
+            term = str(text or "").strip().casefold()
+            if term and term not in terms:
+                terms.append(term)
+    return terms
+
+
+def matches_search(terms, *texts) -> bool:
+    """True when a title or the model's description names a searched subject."""
+    if not terms:
+        return False
+    haystack = " ".join(str(text) for text in texts if text).casefold()
+    return any(term in haystack for term in terms)
+
+
 def search_queries(conn) -> list[dict]:
     """Every active search intent, newest first."""
     out = []

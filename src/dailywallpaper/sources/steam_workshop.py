@@ -28,6 +28,12 @@ MATURE = {"mature", "questionable"}
 _BROWSE_ID = re.compile(r"filedetails/\?id=(\d+)")
 _BROWSE_IMG = re.compile(r'<img[^>]+src="([^"]+)"[^>]*alt="([^"]*)"')
 BROWSE_WINDOW = 2500
+# A search must be ranked by relevance over the whole workshop. The daily
+# listing's "trending in the last 30 days" only *filters* by the text, and
+# Steam splits Chinese into single characters: "c罗" returned 玛丽罗斯 and
+# 罗小黑派对 and not one Ronaldo (checked 2026-11-21), where the relevance
+# sort returned 20 of 20.
+TEXT_SEARCH_QUERY_TYPE = 11  # EPublishedFileQueryType RankedByTextSearch
 
 
 def parse_browse(html: str, limit: int = 50) -> list[dict]:
@@ -74,14 +80,11 @@ class SteamWorkshopClient:
     def browse(self, days: int = 30, per_page: int = 50,
                search_text: str | None = None) -> list[dict]:
         """The public workshop listing, without the Web API."""
-        params = {
-            "appid": APP_ID,
-            "browsesort": "trend",
-            "days": days,
-            "p": 1,
-        }
+        params = {"appid": APP_ID, "p": 1}
         if search_text:
-            params["searchtext"] = search_text
+            params.update(browsesort="textsearch", searchtext=search_text)
+        else:
+            params.update(browsesort="trend", days=days)
         response = self.session.get(
             BROWSE_URL,
             params=params,
@@ -153,8 +156,8 @@ class SteamWorkshopSource:
               query: str | None = None) -> list[Candidate]:
         try:
             details = self.client.query(
-                query_type=self.query_type, days=self.days,
-                per_page=self.per_page, search_text=query,
+                query_type=TEXT_SEARCH_QUERY_TYPE if query else self.query_type,
+                days=self.days, per_page=self.per_page, search_text=query,
             )
         except Exception as exc:
             # The API host is unreachable from here even through a proxy; the

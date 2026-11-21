@@ -1199,6 +1199,7 @@ def test_the_guard_stops_reopening_a_wallpaper_we_never_paints(tmp_path):
     conn.execute("update wallpapers set file_url=? where id=?", (str(scene), wid))
     conn.commit()
     we = _FakeWe(current="")
+    we.running = lambda: True  # up and accepting commands, just not painting
     service = ApplyService(conn, _FakeApplier(), we=we)
 
     for _ in range(3):
@@ -1365,6 +1366,7 @@ def test_a_live_wallpaper_is_muted_after_apply_when_the_switch_is_off(tmp_path):
     conn.commit()
     wid = conn.execute("select id from wallpapers").fetchone()[0]
     we = _FakeWe()
+    we.running = lambda: True  # the engine playing the live wallpaper
     service = ApplyService(
         conn, _FakeApplier(), we=we, dynamic_applier=_FakeApplier()
     )
@@ -1374,6 +1376,23 @@ def test_a_live_wallpaper_is_muted_after_apply_when_the_switch_is_off(tmp_path):
     assert service.apply(wid, tmp_path / "clip.mp4") is True
 
     assert we.sound_calls == ["mute"]
+
+
+def test_no_control_command_reaches_a_stopped_engine(tmp_path):
+    """``-control`` against a stopped WE boots the app as the command's child
+    and the 15 s timeout kills it halfway -- on the UI thread for the tray's
+    sound switch. Muting or closing an engine that is not running is done."""
+    we = _FakeWe(current="")
+    we.rendering_now = False
+    we.running = lambda: False
+    we.close = lambda: (_ for _ in ()).throw(AssertionError("close sent"))
+    we.mute = lambda: (_ for _ in ()).throw(AssertionError("mute sent"))
+    we.unmute = lambda: (_ for _ in ()).throw(AssertionError("unmute sent"))
+    conn, wid, service = _service(tmp_path, we=we)
+
+    assert service.set_sound(False) is True
+    assert service.set_sound(True) is True
+    assert service._we_close() is True
 
 
 class _ModeAwareApplier(_FakeApplier):

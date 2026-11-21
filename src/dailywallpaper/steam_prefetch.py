@@ -52,7 +52,7 @@ class Prefetcher:
         try:
             rows = conn.execute(
                 """
-                select w.source_id, w.file_url, max(a.quality) as quality
+                select w.source_id, w.file_url, w.title, max(a.quality) as quality
                 from wallpapers w
                 join wallpaper_analyses wa on wa.wallpaper_id = w.id
                 join analyses a on a.id = wa.analysis_id
@@ -63,10 +63,18 @@ class Prefetcher:
                   )
                 group by w.id
                 order by quality desc
-                limit ?
                 """,
-                (BANNED_MAX_RATING, CANDIDATE_WINDOW),
+                (BANNED_MAX_RATING,),
             ).fetchall()
+            # A workshop item only becomes a candidate once it is downloaded,
+            # so what the user searched for goes first; by quality alone a
+            # fan-made Ronaldo clip waits behind every polished anime scene.
+            from dailywallpaper.recommend.intents import matches_search, search_terms
+
+            terms = search_terms(conn)
+            rows = sorted(
+                rows, key=lambda row: not matches_search(terms, row["title"])
+            )[:CANDIDATE_WINDOW]
             # The items we would prefetch next must survive eviction, or the
             # cache thrashes: best-ranked is downloaded first, then evicted
             # as the oldest, then downloaded again.

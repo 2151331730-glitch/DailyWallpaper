@@ -64,6 +64,29 @@ def _prefetcher(tmp_path, fake, top_n=2, max_cache_gb=3.0):
     )
 
 
+def test_what_the_user_searched_for_is_downloaded_first(tmp_path):
+    # Not ready means not a candidate: by quality alone a Ronaldo clip waits
+    # behind every polished anime scene in the window.
+    from dailywallpaper.recommend import intents
+
+    conn = _conn(tmp_path)
+    root = tmp_path / "steam_workshop"
+    _remote(conn, "111", 95, root)
+    _remote(conn, "222", 61, root)
+    conn.execute("update wallpapers set title='C罗 皇马时期' where source_id='222'")
+    intents.store(
+        conn,
+        {"kind": "search", "polarity": 1, "tags": [], "query_zh": "c罗",
+         "query_en": "Cristiano Ronaldo", "confidence": 0.9},
+        None, "想看c罗",
+    )
+    fake = FakeSteamCmd(root)
+
+    downloaded = _prefetcher(tmp_path, fake, top_n=1).run_once()
+
+    assert downloaded == ["222"]
+
+
 def test_the_best_missing_item_is_downloaded(tmp_path):
     conn = _conn(tmp_path)
     root = tmp_path / "steam_workshop"

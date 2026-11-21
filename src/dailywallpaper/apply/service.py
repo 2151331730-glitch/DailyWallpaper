@@ -211,7 +211,20 @@ class ApplyService:
             return ""
         return current
 
+    def _we_stopped(self) -> bool:
+        """True when there is a Wallpaper Engine install but no running engine.
+
+        ``-control`` against a stopped engine does not fail: it boots the whole
+        app as the command's child, which the 15 s timeout then kills halfway,
+        on whatever thread asked -- the UI thread for the tray's sound switch.
+        Closing or muting an engine that is not running has already happened,
+        so those commands report success without being sent.
+        """
+        return self.we is not None and not self._we_engine_running()
+
     def _we_close(self) -> bool:
+        if self._we_stopped():
+            return True
         try:
             return bool(self.we and self.we.close())
         except Exception as exc:
@@ -266,6 +279,8 @@ class ApplyService:
         return self._we_close()
 
     def _we_mute(self) -> bool:
+        if self._we_stopped():
+            return True
         try:
             return bool(self.we and self.we.mute())
         except Exception as exc:
@@ -273,6 +288,8 @@ class ApplyService:
             return False
 
     def _we_unmute(self) -> bool:
+        if self._we_stopped():
+            return True
         try:
             return bool(self.we and self.we.unmute())
         except Exception as exc:
