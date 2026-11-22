@@ -1482,3 +1482,32 @@ def test_the_history_tab_is_built_when_first_opened(qapp, tmp_path):
     window.tabs.setCurrentWidget(window.history)
 
     assert window.history.row_count == 1
+
+
+def test_the_tick_thread_sleeps_on_the_click_not_on_a_poll():
+    """It polled every 0.1 s for the whole session; a click (or stop) now
+    wakes it directly, and nothing wakes it otherwise until the guard is due."""
+    import threading
+    import time
+
+    from dailywallpaper.ui.worker import Worker
+
+    worker = Worker(lambda: None, interval=3600)
+    worker._preflight_next = lambda: None
+    got = []
+    thread = threading.Thread(target=lambda: got.append(worker._wait_for_work()))
+    thread.start()
+    time.sleep(0.2)
+    started = time.monotonic()
+    worker._manual.set()
+    thread.join(2)
+    assert got == [True] and time.monotonic() - started < 0.5
+
+    got.clear()
+    thread = threading.Thread(target=lambda: got.append(worker._wait_for_work()))
+    thread.start()
+    time.sleep(0.2)
+    started = time.monotonic()
+    worker.stop()
+    thread.join(2)
+    assert got == [None] and time.monotonic() - started < 0.5

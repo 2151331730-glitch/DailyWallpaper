@@ -94,6 +94,7 @@ class Worker:
 
     def stop(self) -> None:
         self._stop.set()
+        self._manual.set()  # wakes the tick thread, which sleeps on clicks
 
     def _loop(self) -> None:
         # The connection is created here, in the thread that will use it.
@@ -190,8 +191,10 @@ class Worker:
                 # A click that landed during a game is still owed its change:
                 # run the next tick as that manual one.
                 return bool(self._pending_manual)
-            # A click should be picked up within ~0.1 s, not a quarter second.
-            self._stop.wait(min(0.1, remaining))
+            # Sleep on the click itself: it wakes this at once, where a 0.1 s
+            # poll woke the thread ten times a second for the whole session
+            # to find out. ``stop()`` sets the same event.
+            self._manual.wait(min(remaining, max(0.0, next_guard - now)))
         return None
 
     def _maybe_cleanup(self) -> None:

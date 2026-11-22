@@ -191,3 +191,22 @@ def test_a_four_out_of_ten_is_not_a_favourite(tmp_path):
 
     assert liked.exists() and newest.exists()
     assert not meh.exists()
+
+
+def test_the_file_on_the_desktop_is_never_trimmed(tmp_path, monkeypatch):
+    """Under a live wallpaper the desktop shows its still, which is an
+    applied wallpaper's file -- the first the cap deletes -- and not the
+    path last_applied_path names (the project)."""
+    import dailywallpaper.retention as retention
+
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    still = _aged(tmp_path / "wallpapers" / "7.apply.jpg", 9)
+    newer = _aged(tmp_path / "wallpapers" / "8.jpg", 1)
+    _applied(conn, 7)
+    conn.commit()
+    monkeypatch.setattr(retention, "_desktop_wallpaper", lambda: str(still))
+
+    cleanup(tmp_path, _config(tmp_path, wallpapers_max=1), conn)
+
+    assert still.exists() and newer.exists()

@@ -71,6 +71,13 @@ def _protected(conn, wallpapers: Path) -> set[str]:
     ).fetchone()
     if row and row[0]:
         _protect_path(files, Path(row[0]))
+    # And whatever file the desktop shows right now, by Windows' own record:
+    # under a live wallpaper that is its still (wallpapers/<id>.apply.jpg),
+    # which last_applied_path -- the project file -- does not name, and an
+    # applied wallpaper's file is the first the count cap deletes.
+    desktop = _desktop_wallpaper()
+    if desktop:
+        _protect_path(files, Path(desktop))
     row = conn.execute(
         "select value from state where key=?",
         ("next_wallpaper",),
@@ -95,6 +102,16 @@ def _protected(conn, wallpapers: Path) -> set[str]:
         favourite = wallpapers / f"{int(wallpaper_id)}.jpg"
         files.add(str(favourite.resolve()))
     return files
+
+
+def _desktop_wallpaper() -> str:
+    """The desktop picture Windows has on record, or '' off Windows."""
+    try:
+        from dailywallpaper.apply.windows_static import Win32Registry
+
+        return Win32Registry().get("WallPaper") or ""
+    except Exception:
+        return ""
 
 
 def _protect_path(files: set[str], path: Path) -> None:
