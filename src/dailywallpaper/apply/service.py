@@ -97,8 +97,9 @@ def screening_copy(path) -> bool:
 def _still_copy(path) -> bool:
     """True when ``path`` is the ``.apply.jpg`` this app puts on the desktop.
 
-    Wallpaper Engine can be left holding one of these (see ``_we_show_still``),
-    and that is our own picture, not a live wallpaper the user picked in WE.
+    Wallpaper Engine can be left holding one of these (builds before
+    2026-11-22 handed WE the still before closing it), and that is our own
+    picture, not a live wallpaper the user picked in WE.
     """
     return Path(str(path)).name.endswith(".apply.jpg")
 
@@ -199,8 +200,8 @@ class ApplyService:
         """The live wallpaper WE holds right now, or '' when there is none.
 
         WE's config outlives the engine: once WE exits it keeps naming the
-        last thing it played, weeks ago if need be, and after
-        ``_we_show_still`` it names our own picture. Neither is a wallpaper
+        last thing it played, weeks ago if need be, and older builds left it
+        naming our own still picture. Neither is a wallpaper
         the desktop is showing. Recording that stale name as "what this change
         replaced" made every undo reopen it -- on this machine a scene from
         2026-11-10, booting Wallpaper Engine from the UI thread (two 15 s
@@ -222,13 +223,28 @@ class ApplyService:
         """
         return self.we is not None and not self._we_engine_running()
 
-    def _we_close(self) -> bool:
+    def _we_quit(self) -> bool:
+        """Take Wallpaper Engine off the desktop by ending it.
+
+        A still picture is Windows' job; WE only belongs on the desktop while
+        it plays a live wallpaper. ``closeWallpaper`` hid the picture and kept
+        the engine resident with the old wallpaper in memory, and that memory
+        came back: a monitor wake redrew it over the new picture, and the
+        workaround -- handing WE the new still and closing again on every
+        change -- made a closed engine pop its window back up, showing what it
+        remembered, on each "换一张". An engine that is not running has
+        nothing to remember. Starting it again for the next live wallpaper is
+        the cold path, which loads the pre-pointed selection by itself.
+        """
         if self._we_stopped():
             return True
+        quit_engine = getattr(self.we, "quit", None)
         try:
-            return bool(self.we and self.we.close())
+            if quit_engine is not None:
+                return bool(quit_engine())
+            return bool(self.we and self.we.close())  # controls without quit
         except Exception as exc:
-            logger.warning(f"WE close failed: {exc}")
+            logger.warning(f"WE quit failed: {exc}")
             return False
 
     def _we_open(self, path: Path) -> bool:
@@ -253,30 +269,6 @@ class ApplyService:
         except Exception as exc:
             logger.warning(f"WE path preparation failed: {exc}")
             return None
-
-    def _we_show_still(self, picture: Path) -> bool:
-        """Hand our still picture to WE before taking it off the desktop.
-
-        ``closeWallpaper`` stops the picture, not the engine's memory: WE keeps
-        the live wallpaper loaded and starts drawing it again on its own. A
-        monitor wake does exactly that, which is the old dynamic wallpaper
-        showing for a few seconds after the screen comes back -- until the
-        guard closes WE again ten seconds later. Loading the picture we just
-        put up makes whatever WE resumes *this* image; WE records it in
-        ``selectedwallpapers`` as it opens, so a restart paints the right one
-        too. Best effort: an engine that refuses the image is simply closed,
-        which is what the app did before.
-        """
-        if self.we is None:
-            return False
-        target = Path(picture)
-        applied = target.with_suffix(".apply.jpg")
-        if applied.is_file():
-            target = applied
-        prepared = self._we_prepared(target)
-        if prepared is not None:
-            self._we_open(prepared)
-        return self._we_close()
 
     def _we_mute(self) -> bool:
         if self._we_stopped():
@@ -338,9 +330,9 @@ class ApplyService:
         WE's config records what we last fed the engine, not what is on the
         desktop, so it tells the truth only while the engine is up *and*
         holding a live wallpaper. It says nothing after the engine exits, and
-        a still copy is our own event record: ``_we_show_still`` writes it
-        after the desktop was already set, so it names the picture before the
-        current one. In both cases the desktop itself is the evidence.
+        a still copy is our own event record (older builds wrote it after the
+        desktop was already set), so it names the picture before the current
+        one. In both cases the desktop itself is the evidence.
         """
         current = self._we_selection()
         if current:
@@ -515,15 +507,13 @@ class ApplyService:
         # cold start is a project nobody was looking at.
         state = self.applier.snapshot()
         we_before = self._we_selection()
-        # A WE apply switches the project itself; a static one has to release
-        # the live wallpaper -- but only *after* the new picture is in place.
-        # Closing first showed the old Windows wallpaper in the gap between
-        # the two, which is the flash on the way to a still picture.
-        # Whether WE is *drawing* is the wrong question here: its desktop
-        # window can go unrecognised while the app still owns the screen, and
-        # then the close is skipped and the still picture only appears when
-        # the guard gets to it ten seconds later.
-        close_we = bool(
+        # A WE apply switches the project itself. A static one sets the picture
+        # and then ends the engine on top of it; ending takes about a second,
+        # and in every replay (2026-11-22, desktop read back every ~0.1 s)
+        # what it uncovered was the new picture. Running is the test, not
+        # drawing: a resident engine that is not drawing still holds an old
+        # wallpaper it will put back on the next monitor wake.
+        quit_we = bool(
             self.we and method == "static" and self._we_engine_running()
         )
         if method == "static":
@@ -539,11 +529,12 @@ class ApplyService:
         # blackout there is pure downside -- when the boot fails (a 32-bit
         # engine that went unrecognised, a slow disk) the black picture is all
         # the user sees, for a full minute.
+        # The engine is not closed first: ``openWallpaper`` on a drawing engine
+        # swaps the projects itself, and a closed-but-resident engine reopens by
+        # drawing whatever it last had -- the previous wallpaper.
         blackout = None
         if method == "we" and self._we_engine_running():
             blackout = self._start_blackout()
-            if blackout is not None and self.we is not None and self.we_rendering():
-                self._we_close()
         ok = False
         try:
             if method == "static":
@@ -560,13 +551,11 @@ class ApplyService:
             return False
         finally:
             self._finish_blackout(blackout, ok)
-        if ok and close_we:
-            # Now that the desktop picture is the new one, take WE off it. A
-            # failed close is not a failed change: the guard retries within
-            # ten seconds and the picture is already in place underneath.
-            # Hand it the new picture on the way out, or a monitor wake
-            # repaints the live wallpaper it still holds.
-            if not self._we_show_still(image_path):
+        if ok and quit_we:
+            # The desktop shows the new picture now; end WE on top of it. A
+            # failure is not a failed change: the guard retries within ten
+            # seconds and the picture is already in place underneath.
+            if not self._we_quit():
                 logger.warning(
                     f"apply {wallpaper_id}: Wallpaper Engine stayed over the"
                     " new picture; the guard will retry"
@@ -585,7 +574,7 @@ class ApplyService:
                 # back underneath changes nothing while WE owns the screen, so
                 # take the engine off it -- otherwise the desktop stays black
                 # until the guard gives up minutes later.
-                self._we_close()
+                self._we_quit()
             # WE was never closed on this path (the close happens after a
             # successful static apply), so there is nothing to put back.
             return False
@@ -843,10 +832,11 @@ class ApplyService:
         applied = target.with_suffix(".apply.jpg")
         if applied.is_file():
             target = applied
-        if not self._we_close():
+        # Ended, not closed: a closed engine keeps the banned project loaded,
+        # and one that exits normally writes its config on the way out, over
+        # the selection about to be rewritten.
+        if not self._we_quit():
             return False
-        # WE writes its config on the way out; give it a moment first.
-        self.sleep(0.3)
         try:
             if self.we is None or not self.we.replace_selection(
                     target, monitor=self.monitor):
@@ -907,11 +897,11 @@ class ApplyService:
         if self._dynamic_failures >= DYNAMIC_REOPEN_LIMIT:
             # WE accepted this project several times and never painted it.
             # Reopening it again only keeps the blackout picture on screen, so
-            # close the engine -- the still picture underneath becomes what the
+            # end the engine -- the still picture underneath becomes what the
             # user sees -- and stay away for a while.
             self._dynamic_hold_until = now + DYNAMIC_GIVE_UP_SECONDS
             self._dynamic_failures = 0
-            self._we_close()
+            self._we_quit()
             logger.warning(
                 f"keep_visible: gave up on WE project {target_folder.name}"
                 " after repeated failed reopens; the still picture stays"
@@ -1030,21 +1020,24 @@ class ApplyService:
         we_active = bool(self.we) and self.we_rendering()
         if ours and not we_active:
             return False
+        ok = True
+        if not ours:
+            # Picture first, engine second: ending WE over a desktop that does
+            # not yet show our picture would uncover whatever it shows now.
+            try:
+                result = self.applier.apply(target, style=self.style)
+                ok = bool(result.ok)
+                if not ok:
+                    logger.warning(f"keep_visible: re-apply failed: {result.error}")
+            except Exception as exc:
+                logger.warning(f"keep_visible: re-apply failed: {exc}")
+                return False
         if we_active:
-            if not self._we_show_still(target):
-                logger.warning("keep_visible: WE did not close")
+            if self._we_quit():
+                logger.info("keep_visible: ended Wallpaper Engine over our image")
             else:
-                logger.info("keep_visible: closed Wallpaper Engine over our image")
-        if ours:
-            return True
-        try:
-            result = self.applier.apply(target, style=self.style)
-        except Exception as exc:
-            logger.warning(f"keep_visible: re-apply failed: {exc}")
-            return False
-        if not result.ok:
-            logger.warning(f"keep_visible: re-apply failed: {result.error}")
-        return bool(result.ok)
+                logger.warning("keep_visible: Wallpaper Engine did not exit")
+        return ok
 
     def _user_picked(self, current: str) -> bool:
         """True when the desktop is showing a picture the user chose themselves.
@@ -1068,7 +1061,7 @@ class ApplyService:
         """Take Wallpaper Engine off the desktop after a login (spec 9.1).
 
         WE starts with Windows and may restore its own live wallpaper over a
-        static one. Closing the engine is all that is needed: WE draws over
+        static one. Ending the engine is all that is needed: WE draws over
         the Windows wallpaper rather than replacing it, so the picture
         underneath is still the one applied last time. It used to re-apply
         that picture too, which repainted the desktop at every login -- one
@@ -1100,7 +1093,7 @@ class ApplyService:
             return False
         try:
             if self.we is not None and self.we_rendering():
-                return self._we_show_still(path)
+                return self._we_quit()
             return False
         except Exception as exc:
             logger.warning(f"startup: {exc}")
@@ -1150,10 +1143,10 @@ class ApplyService:
         background = getattr(self.applier, "background_type", None)
         if previous_mode not in (None, 0) and background is not None:
             background.set(int(previous_mode))
-        if self.we is not None and self.we_rendering():
-            # Undoing a live wallpaper: WE draws over the picture just put
-            # back, so take it off the desktop the way a static apply does.
-            self._we_show_still(Path(row["previous_wallpaper"]))
+        if self.we is not None and self._we_engine_running():
+            # Back to a still picture: end WE the way a static apply does,
+            # after the picture has been set.
+            self._we_quit()
         self._mark_undo()
         return True
 

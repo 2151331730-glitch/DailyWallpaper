@@ -300,3 +300,28 @@ def test_running_counts_either_build(tmp_path, monkeypatch):
     assert control.running() is True
     # And -control then has to address that same live build.
     assert control.exe.name == "wallpaper32.exe"
+
+
+def test_quit_ends_the_engine_and_its_helpers():
+    """``closeWallpaper`` left the engine resident with the old wallpaper
+    loaded; it came back on wake and on every later ``openWallpaper``."""
+    runner = FakeRunner()
+    alive = {"up": True}
+
+    def run(cmd, **kwargs):
+        runner.calls.append(cmd)
+        alive["up"] = False
+        return runner(cmd, **kwargs)
+
+    ctl = WeControl(Path("C:/WE"), FIXTURE, runner=run, processes=lambda: alive["up"])
+
+    assert ctl.quit() is True
+    killed = [cmd for cmd in runner.calls if cmd and cmd[0] == "taskkill"]
+    assert killed and all("/T" in cmd and "/F" in cmd for cmd in killed)
+
+
+def test_quit_reports_an_engine_that_will_not_die():
+    runner = FakeRunner()
+    ctl = WeControl(Path("C:/WE"), FIXTURE, runner=runner, processes=lambda: True)
+
+    assert ctl.quit(wait_seconds=0.2) is False

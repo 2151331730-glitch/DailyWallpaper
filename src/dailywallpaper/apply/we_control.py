@@ -386,6 +386,38 @@ class WeControl:
     def close(self) -> bool:
         return self._run("-control", "closeWallpaper")
 
+    def quit(self, wait_seconds: float = 5.0) -> bool:
+        """End the engine itself; True once no engine process is left.
+
+        WE has no command-line quit, and ``closeWallpaper`` leaves the process
+        resident with the wallpaper still loaded, which it draws again on a
+        monitor wake or the next ``openWallpaper``. ``/T`` takes the render
+        helpers (``webwallpaper64``) with it. A killed engine does not write
+        its config on the way out, so a selection written for the next cold
+        start stays written.
+        """
+        for name in WE_EXE_NAMES:
+            if self.processes is None and not process_running(name):
+                continue
+            try:
+                self.runner(
+                    ["taskkill", "/IM", name, "/F", "/T"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as exc:  # a missing taskkill is "still running"
+                logger.warning(f"wallpaper engine could not be ended: {exc}")
+        deadline = time.monotonic() + wait_seconds
+        while self.running():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
+
     def mute(self) -> bool:
         """Silence every live wallpaper in WE (scene sound, video audio)."""
         return self._run("-control", "mute")

@@ -47,6 +47,7 @@ class _FakeWe:
         self.replaced_monitors = []
         self.sound_calls = []
         self.started = 0
+        self.quits = 0
 
     def current(self):
         return self._current
@@ -54,6 +55,11 @@ class _FakeWe:
     def start(self):
         self.started += 1
         return True
+
+    def quit(self):
+        self.quits += 1
+        self.rendering_now = False
+        return self.close_ok
 
     def rendering(self):
         return self.rendering_now
@@ -146,7 +152,7 @@ def test_we_is_closed_after_the_static_picture_is_in_place(tmp_path):
     conn, wid, service = _service(tmp_path, we=we)
 
     assert service.apply(wid, tmp_path / "new.jpg") is True
-    assert we.closed == 1
+    assert we.quits == 1
 
 
 def test_a_failed_static_apply_never_closes_we(tmp_path):
@@ -154,7 +160,7 @@ def test_a_failed_static_apply_never_closes_we(tmp_path):
     conn, wid, service = _service(tmp_path, ok=False, we=we)
 
     assert service.apply(wid, tmp_path / "new.jpg") is False
-    assert we.closed == 0
+    assert we.quits == 0
     assert we.opened == []
 
 
@@ -168,13 +174,12 @@ def test_a_failed_we_close_does_not_undo_the_new_picture(tmp_path):
     assert conn.execute("select count(*) from change_log").fetchone()[0] == 1
 
 
-def test_the_engine_is_handed_our_picture_before_it_is_taken_off(tmp_path):
-    """A wake repaints whatever WE still holds, so it must not be the live one.
-
-    ``closeWallpaper`` stops the picture but keeps the live wallpaper loaded;
-    the monitor coming back made WE draw that one over our still image for a
-    few seconds, until the guard closed it again.
-    """
+def test_a_still_picture_ends_the_engine_instead_of_feeding_it(tmp_path):
+    """``closeWallpaper`` kept WE resident with a wallpaper loaded, which it
+    drew again on a monitor wake; the workaround handed it our still and
+    closed it on every change, so a closed engine popped back up showing what
+    it remembered -- "点换一张会先切到上一张再换". A still picture now ends WE,
+    and nothing is opened in it at all."""
     we = _FakeWe()
     conn, wid, service = _service(tmp_path, we=we)
     image = tmp_path / "new.jpg"
@@ -182,11 +187,11 @@ def test_the_engine_is_handed_our_picture_before_it_is_taken_off(tmp_path):
 
     assert service.apply(wid, image) is True
 
-    assert we.opened[-1].endswith("new.apply.jpg")
-    assert we.closed == 1
+    assert we.opened == []
+    assert we.quits == 1
 
 
-def test_the_guard_hands_the_still_picture_over_when_we_takes_the_desktop(tmp_path):
+def test_the_guard_ends_we_when_it_takes_the_desktop(tmp_path):
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     image = _big_image(tmp_path / "wall.jpg")
@@ -204,8 +209,8 @@ def test_the_guard_hands_the_still_picture_over_when_we_takes_the_desktop(tmp_pa
 
     assert service.keep_visible() is True
 
-    assert we.opened[-1].endswith("wall.apply.jpg")
-    assert we.closed == 1
+    assert we.opened == []
+    assert we.quits == 1
 
 
 def test_a_we_that_is_up_but_not_drawing_is_still_closed(tmp_path):
@@ -218,7 +223,7 @@ def test_a_we_that_is_up_but_not_drawing_is_still_closed(tmp_path):
     conn, wid, service = _service(tmp_path, we=we)
 
     assert service.apply(wid, tmp_path / "new.jpg") is True
-    assert we.closed == 1
+    assert we.quits == 1
 
 
 def test_undo_restores_the_previous_wallpaper(tmp_path):
@@ -446,7 +451,7 @@ def test_a_static_apply_releases_wallpaper_engine(tmp_path):
     conn, wid, service = _service(tmp_path, we=we)
 
     assert service.apply(wid, tmp_path / "new.jpg") is True
-    assert we.closed == 1
+    assert we.quits == 1
 
 
 def test_a_dynamic_apply_does_not_close_wallpaper_engine_first(tmp_path):
@@ -521,6 +526,10 @@ def test_a_live_swap_paints_the_desktop_black_first(tmp_path):
 
     assert applier.applied[0].name == "blackout.png"
     assert applier.restored, "the desktop picture has to come back"
+    # Swapped on the drawing engine, never closed first: a closed engine
+    # reopens by drawing what it last had, i.e. the previous wallpaper.
+    assert control.closed == 0 and control.quits == 0
+    assert control.opened[-1].endswith("222/project.json")
 
 
 def test_a_failed_live_swap_restores_the_desktop_immediately(tmp_path):
@@ -689,7 +698,7 @@ def test_startup_takes_wallpaper_engine_off_our_static_picture(tmp_path):
     service = ApplyService(conn, _FakeApplier(wallpaper=""), we=we)
 
     assert service.ensure_visible() is True
-    assert we.closed == 1
+    assert we.quits == 1
     # The Windows wallpaper underneath is already ours; re-applying it would
     # repaint the desktop, which is the flash at every boot.
     assert service.applier.applied == []
@@ -705,7 +714,7 @@ def test_startup_leaves_a_dynamic_wallpaper_alone(tmp_path):
     service = ApplyService(conn, _FakeApplier(), we=we)
 
     assert service.ensure_visible() is False
-    assert we.closed == 0
+    assert we.quits == 0
     assert service.applier.applied == []
 
 
@@ -732,7 +741,7 @@ def test_startup_without_history_does_nothing(tmp_path):
     service = ApplyService(conn, _FakeApplier(), we=we)
 
     assert service.ensure_visible() is False
-    assert we.closed == 0
+    assert we.quits == 0
 
 
 def test_startup_failure_is_reported_not_raised(tmp_path):
@@ -930,7 +939,7 @@ def test_keep_visible_closes_wallpaper_engine_over_our_image(tmp_path):
 
     assert service.keep_visible() is True
 
-    assert we.closed == 1
+    assert we.quits == 1
     assert applier.applied == []
 
 
@@ -950,7 +959,7 @@ def test_keep_visible_does_nothing_when_nothing_took_over(tmp_path):
 
     assert service.keep_visible() is False
 
-    assert we.closed == 0
+    assert we.quits == 0
     assert applier.applied == []
 
 
@@ -1020,17 +1029,17 @@ def test_a_closed_engine_is_not_closed_again_while_it_stays_closed(tmp_path):
     service = ApplyService(conn, applier, we=we)
 
     assert service.keep_visible() is True
-    assert we.closed == 1
+    assert we.quits == 1
 
     # WE stays stopped: every check must not spawn another control command.
     we.rendering_now = False
     assert service.keep_visible() is False
-    assert we.closed == 1
+    assert we.quits == 1
 
     # WE started drawing again.
     we.rendering_now = True
     assert service.keep_visible() is True
-    assert we.closed == 2
+    assert we.quits == 2
 
 def test_inspection_is_cached_after_preflight(tmp_path, monkeypatch):
     import dailywallpaper.analysis.quality as quality
@@ -1195,7 +1204,7 @@ def test_a_failed_live_swap_takes_the_engine_off_the_desktop(tmp_path):
 
     assert service.apply(wid, project) is False
 
-    assert control.closed == 1
+    assert control.quits == 1
 
 
 def test_the_guard_stops_reopening_a_wallpaper_we_never_paints(tmp_path):
@@ -1219,11 +1228,11 @@ def test_the_guard_stops_reopening_a_wallpaper_we_never_paints(tmp_path):
         service.keep_visible()
 
     assert len(we.opened) == 3
-    assert we.closed == 0
+    assert we.quits == 0
 
     service._last_dynamic_attempt = 0.0
     assert service.keep_visible() is True
-    assert we.closed == 1, "the engine has to come off the black desktop"
+    assert we.quits == 1, "the engine has to come off the black desktop"
 
     # And it stays away instead of starting the loop again immediately.
     service._last_dynamic_attempt = 0.0
@@ -1261,7 +1270,7 @@ def test_forget_banned_selection_moves_we_off_the_rated_one(tmp_path):
     service = ApplyService(conn, _FakeApplier(), we=we, sleep=lambda s: None)
 
     assert service.forget_banned_selection() is True
-    assert we.closed == 1
+    assert we.quits == 1
     assert we.replaced == [str(image.with_suffix(".apply.jpg")).replace("\\", "/")]
     # The rewrite must target the monitor this app drives, not whichever
     # entry WE happens to list first.
@@ -1314,7 +1323,7 @@ def test_forget_banned_selection_ignores_our_own_still_picture(tmp_path):
                            sleep=lambda s: None)
 
     assert service.forget_banned_selection() is False
-    assert we.closed == 0
+    assert we.quits == 0
     assert we.replaced == []
 
 
@@ -1398,13 +1407,14 @@ def test_no_control_command_reaches_a_stopped_engine(tmp_path):
     we.rendering_now = False
     we.running = lambda: False
     we.close = lambda: (_ for _ in ()).throw(AssertionError("close sent"))
+    we.quit = lambda: (_ for _ in ()).throw(AssertionError("quit attempted"))
     we.mute = lambda: (_ for _ in ()).throw(AssertionError("mute sent"))
     we.unmute = lambda: (_ for _ in ()).throw(AssertionError("unmute sent"))
     conn, wid, service = _service(tmp_path, we=we)
 
     assert service.set_sound(False) is True
     assert service.set_sound(True) is True
-    assert service._we_close() is True
+    assert service._we_quit() is True
 
 
 class _ModeAwareApplier(_FakeApplier):
