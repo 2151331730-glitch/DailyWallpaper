@@ -106,12 +106,10 @@ def test_a_changed_intent_reopens_today_and_drops_the_parked_pick(tmp_path):
         SimpleNamespace(app=SimpleNamespace()), conn, None, [], None, None
     )
     pipeline.shortlist = ["stale"]
-    pipeline._prepared_on = "prepared_2026-10-28"
 
     pipeline.invalidate(datetime(2026, 10, 28, 17, 41))
 
     assert pipeline.shortlist == []
-    assert pipeline._prepared_on is None
     keys = {row[0] for row in conn.execute("select key from state")}
     assert not keys & {"prepared_2026-10-28", "prepare_retry_at_2026-10-28", PREPARED_KEY}
     assert conn.execute(

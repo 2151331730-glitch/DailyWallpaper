@@ -1307,7 +1307,6 @@ def test_a_malformed_analysis_is_not_retried_on_the_next_prepare(tmp_path):
     first_calls = broken.calls
 
     pipeline.shortlist = []
-    pipeline._prepared_on = None
     pipeline.prepare(datetime(2026, 10, 18, 10, 0), force=True)
 
     assert broken.calls == first_calls, "the known-bad image was tried again"
@@ -1763,6 +1762,12 @@ def test_a_remote_workshop_item_waits_for_its_download(tmp_path):
     )
     first.prepare(datetime(2026, 10, 18, 9, 0))
     assert first.shortlist == []
+    # Nothing qualified: the day is not settled, a retry is scheduled.
+    keys = {row[0] for row in conn.execute("select key from state")}
+    assert "prepared_2026-10-18" not in keys
+    assert "prepare_retry_at_2026-10-18" in keys
+    conn.execute("update state set value='0' where key='prepare_retry_at_2026-10-18'")
+    conn.commit()  # ... and it is due now
 
     (root / "123").mkdir(parents=True)
     (root / "123" / "project.json").write_text("{}", encoding="utf-8")
@@ -2312,3 +2317,31 @@ def test_the_daily_pass_keeps_enough_originals_for_an_offline_day(tmp_path):
     assert all(pipeline.conn.execute(
         "select source from wallpapers where id=?", (wid,)).fetchone()[0] == "wallhaven"
         for wid in served)
+
+
+def test_an_empty_pass_does_not_end_the_day_for_this_process(tmp_path):
+    """2026-11-10 09:27: a pass found nothing, an in-process "prepared today"
+    flag was set anyway, and the next prepare logged "this process already
+    prepared today" while the database said the day was not done. One
+    schedule now: an empty pass books a retry, and the same process takes it
+    once it is due."""
+    clock = Clock(datetime(2026, 10, 18, 9, 0))
+    cfg, conn, pipeline, budget = _pipeline(
+        tmp_path, ImageSession(), Provider([_scores(90, 10)]), clock
+    )
+    source = pipeline.sources[0]
+    offered = source.candidates
+    source.candidates = []
+
+    pipeline.prepare(clock.now())
+    assert pipeline.shortlist == []
+
+    pipeline.prepare(clock.now())  # not due yet: nothing runs
+    assert pipeline.shortlist == []
+
+    conn.execute("update state set value='0' where key='prepare_retry_at_2026-10-18'")
+    conn.commit()
+    source.candidates = offered
+    pipeline.prepare(clock.now())
+
+    assert pipeline.shortlist, "the same process retried once the retry was due"

@@ -201,9 +201,6 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         self._ffmpeg_ok = None
         # The worker sets this so a manual click can cut a long prepare short.
         self.should_stop = lambda: False
-        # In-memory only: the prepared shortlist does not survive a restart,
-        # so persisting this would strand the day exactly like the dry-run bug.
-        self._prepared_on = None
         self._rate_limited_streak = 0
         # A host that just timed out will time out again; without this one
         # dead CDN cost 30 s per candidate and the click looked broken.
@@ -311,12 +308,10 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
         """
         day = now.date().isoformat()
         self.shortlist = []
-        self._prepared_on = None
         for key in (
             f"prepared_{day}",
             f"prepare_retry_at_{day}",
             f"prepare_retry_count_{day}",
-            "empty_prepare_at",
         ):
             self._state_clear(key)
         self._supersede_prepared()
@@ -479,38 +474,31 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             rank([d for d in decisions if not d.search_hit], day),
         ])
 
+    def _network_pass_due(self, day: str) -> bool:
+        """Whether today's network pass still has to run, and may run now.
+
+        One schedule, kept in the database so a restart reads the same answer:
+        ``prepared_<day>`` once the day's pool is settled, otherwise
+        ``prepare_retry_at_<day>`` for the earliest next attempt. There used to
+        be two more voices -- an in-process "done today" flag and a global
+        "empty fetch" throttle -- and the flag was also set when a pass found
+        nothing, so that process never fetched again that day while the
+        database said it should (2026-11-10 09:27: "media plan: 0", then
+        "prepare skipped: this process already prepared today").
+        """
+        if self._state_number(f"prepared_{day}") is not None:
+            return False
+        retry_at = self._state_number(f"prepare_retry_at_{day}")
+        return retry_at is None or time.time() >= retry_at
+
     def prepare(self, now, force: bool = False, dry_run: bool = False) -> None:
-        # A dry run must not consume the day's one prepare: its shortlist
-        # only lives in memory, so a later real run would find nothing.
         day = now.date().isoformat()
         prepared_key = f"prepared_{day}"
         retry_at_key = f"prepare_retry_at_{day}"
-        if self._prepared_on == prepared_key and not force:
-            # One pass per day: the resident loop ticks every 60 s.
-            logger.info("prepare skipped: this process already prepared today")
+        retry_count_key = f"prepare_retry_count_{day}"
+        if not force and not self._network_pass_due(day):
+            logger.debug("prepare skipped: today's pass is done or not due yet")
             return
-        if not force:
-            # The pool can already be complete after a restart: rebuilding it
-            # would re-pay for new candidates and only duplicates work.
-            row = self.conn.execute(
-                "select 1 from state where key=?", (prepared_key,)
-            ).fetchone()
-            if row is not None:
-                self._prepared_on = prepared_key
-                logger.info("prepare skipped: the database says today is prepared")
-                return
-            retry_at = self._state_number(retry_at_key)
-            if retry_at is not None and time.time() < retry_at:
-                return
-        throttle = self.conn.execute(
-            "select value from state where key='empty_prepare_at'"
-        ).fetchone()
-        if throttle is not None and not force:
-            try:
-                if time.time() - float(throttle[0]) < 1800:
-                    return
-            except (TypeError, ValueError):
-                pass
 
         # The proxy may have come up (or gone down) since the last pass.
         logger.info("prepare running: rebuilding the pool")
@@ -615,47 +603,32 @@ class RealPipeline(FetchMixin, EvaluateMixin, MaterializeMixin, SelectMixin):
             # or leave a retry throttle behind for the real run.
             self.conn.commit()
             return
-        if self.shortlist:
-            self._state_clear("empty_prepare_at")
-            retries = int(self._state_number(f"prepare_retry_count_{day}") or 0)
-            # A source that fetched fine can still lose every candidate when
-            # its image host drops out mid-pass (the proxy answering the probe
-            # at login, then restarting): 2026-11-17 and 11-18 both lost all
-            # twenty search results that way and never tried again that day.
-            missing = failed_sources + [
-                f"host {host}" for host in sorted(self._unreachable_hosts)
-            ]
-            if missing and retries < MAX_PREPARE_RETRIES:
-                # The pool is missing at least one source (probably the proxy
-                # was not up yet). Keep this pass but rebuild later instead of
-                # fixing the whole day on a snapshot taken before Wi-Fi.
-                self._state_set(
-                    retry_at_key, str(time.time() + PREPARE_RETRY_SECONDS)
-                )
-                self._state_set(f"prepare_retry_count_{day}", str(retries + 1))
-                logger.info(
-                    "pool incomplete ("
-                    + ", ".join(missing)
-                    + f"); retrying in {PREPARE_RETRY_SECONDS // 60} min"
-                )
-            else:
-                self._state_set(prepared_key, "1")
-                self._state_clear(retry_at_key)
-                self._state_clear(f"prepare_retry_count_{day}")
-                self._prepared_on = prepared_key
-            self.conn.commit()
+        # A source that fetched fine can still lose every candidate when its
+        # image host drops out mid-pass (the proxy answering the probe at
+        # login, then restarting): 2026-11-17 and 11-18 both lost all twenty
+        # search results that way. An incomplete pool, or an empty one, is
+        # kept for now and rebuilt later instead of fixing the whole day on a
+        # snapshot taken before the network was up.
+        missing = failed_sources + [
+            f"host {host}" for host in sorted(self._unreachable_hosts)
+        ]
+        if not self.shortlist:
+            missing.append("nothing qualified")
+        retries = int(self._state_number(retry_count_key) or 0)
+        if missing and retries < MAX_PREPARE_RETRIES:
+            self._state_set(retry_at_key, str(time.time() + PREPARE_RETRY_SECONDS))
+            self._state_set(retry_count_key, str(retries + 1))
+            logger.info(
+                "pool incomplete ("
+                + ", ".join(missing)
+                + f"); retrying in {PREPARE_RETRY_SECONDS // 60} min"
+            )
         else:
-            # Nothing qualified. The day is not marked as prepared in the DB:
-            # a fresh process (or a later retry) may still find a usable
-            # candidate, e.g. once a Steam item has finished downloading.
-            # Only an entirely empty fetch needs the cross-process backoff.
+            self._state_set(prepared_key, "1")
             self._state_clear(retry_at_key)
-            if not raw:
-                # No source returned anything: probably a transient network
-                # failure at login. Retry in half an hour rather than skip.
-                self._state_set("empty_prepare_at", str(time.time()))
-            self._prepared_on = prepared_key
-            self.conn.commit()
+            self._state_clear(retry_count_key)
+        self.conn.commit()
+
 
 def build_sources(cfg, session) -> list:
     """The sources ``cfg`` turns on, built from scratch.
