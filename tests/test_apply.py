@@ -260,15 +260,28 @@ def test_undo_without_history_returns_false(tmp_path):
     assert service.undo_last() is False
 
 
-def test_undo_reopens_the_previous_we_project(tmp_path):
-    we = _FakeWe()
-    # closeWallpaper stops the picture, not the process.
-    we.running = lambda: True
+def test_undo_brings_the_previous_live_wallpaper_back(tmp_path):
+    """The still picture ended WE, so undo has to start it again on the old
+    project -- by the cold path, never ``-control`` -- with that project's
+    still put back underneath first."""
+    scene = tmp_path / "live" / "scene.pkg"
+    scene.parent.mkdir()
+    scene.write_bytes(b"x")
+    we = _FakeWe(current=str(scene))
+    state = {"up": True}
+    we.running = lambda: state["up"]
+    we.quit = lambda: state.update(up=False) or True
+    we.start = lambda: state.update(up=True) or True
     conn, wid, service = _service(tmp_path, we=we)
-    service.apply(wid, tmp_path / "new.jpg")
+    assert service.apply(wid, tmp_path / "new.jpg") is True
+    assert state["up"] is False  # the picture ended the engine
 
     assert service.undo_last() is True
-    assert we.opened[-1] == "D:/we/scene.pkg"
+
+    assert state["up"] is True
+    assert we.opened == []  # started on it, not commanded
+    assert we.replaced[-1].endswith("live/scene.pkg")
+    assert service.applier.restored[-1].wallpaper.endswith("old.jpg")
 
 
 def test_a_stopped_engine_s_stale_selection_is_not_what_a_change_replaced(tmp_path):
@@ -487,23 +500,44 @@ def test_a_dynamic_apply_does_not_close_wallpaper_engine_first(tmp_path):
     assert service.apply(wid, project) is True
 
 
-def test_a_live_swap_paints_the_desktop_black_first(tmp_path):
-    # Between two live wallpapers WE unloads one before the other is ready.
-    # The desktop is painted black first so that gap is a black beat instead
-    # of a flash of the old still picture.
-    from dailywallpaper.apply.we_applier import WeApplier
+def _live_row(tmp_path, source_id="222", preview=True):
+    from PIL import Image
 
-    project = tmp_path / "222" / "project.json"
+    project = tmp_path / source_id / "project.json"
     project.parent.mkdir()
-    project.write_bytes(b"x")
+    project.write_text('{"type": "Scene", "preview": "preview.jpg"}', encoding="utf-8")
+    if preview:
+        Image.new("RGB", (64, 64), (200, 30, 30)).save(project.parent / "preview.jpg")
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     conn.execute(
         "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','222','scene','x')"
+        " values('we_workshop',?,'scene','x')",
+        (source_id,),
     )
     conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
+    wid = conn.execute("select max(id) from wallpapers").fetchone()[0]
+    return conn, wid, project
+
+
+def _live_service(conn, control, applier=None):
+    from dailywallpaper.apply.we_applier import WeApplier
+
+    return ApplyService(
+        conn,
+        applier or _FakeApplier(),
+        we=control,
+        dynamic_applier=WeApplier(control, sleep=lambda s: None, attempts=1, interval=0.01),
+        sleep=lambda s: None,
+    )
+
+
+def test_a_live_wallpaper_gets_its_own_still_underneath(tmp_path):
+    """Whatever uncovers the desktop -- WE swapping projects, starting, dying
+    -- must uncover *this* wallpaper. The old design left yesterday's picture
+    there and hid the swap behind a black picture that a timer thread later
+    swapped back for that stale picture."""
+    conn, wid, project = _live_row(tmp_path)
     control = _FakeWe(current="D:/we/old/scene.pkg")
 
     def open_and_resolve(file, monitor=0):
@@ -513,161 +547,48 @@ def test_a_live_swap_paints_the_desktop_black_first(tmp_path):
 
     control.open = open_and_resolve
     applier = _FakeApplier()
-    service = ApplyService(
-        conn,
-        applier,
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None),
-        sleep=lambda s: None,
-        spawn=lambda target: target(),
-    )
+    service = _live_service(conn, control, applier)
 
     assert service.apply(wid, project) is True
 
-    assert applier.applied[0].name == "blackout.png"
-    assert applier.restored, "the desktop picture has to come back"
-    # Swapped on the drawing engine, never closed first: a closed engine
-    # reopens by drawing what it last had, i.e. the previous wallpaper.
+    still = tmp_path / "wallpapers" / f"{wid}.jpg"
+    assert applier.applied == [still] and still.is_file()
+    assert applier.restored == []  # it stays: nothing is "put back" later
+    # Swapped on the drawing engine, never closed or ended first.
     assert control.closed == 0 and control.quits == 0
     assert control.opened[-1].endswith("222/project.json")
 
 
-def test_a_failed_live_swap_restores_the_desktop_immediately(tmp_path):
-    from dailywallpaper.apply.we_applier import WeApplier
-
-    project = tmp_path / "333" / "project.json"
-    project.parent.mkdir()
-    project.write_bytes(b"x")
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','333','scene','x')"
-    )
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    control = _FakeWe(current="D:/we/old/scene.pkg")
+def test_a_failed_live_swap_puts_the_previous_picture_back(tmp_path):
+    conn, wid, project = _live_row(tmp_path, "333")
+    control = _FakeWe(current="D:/we/old/scene.pkg")  # drawing: was live before
     control.open = lambda file, monitor=0: False
-    applier = _FakeApplier()
-    waits = []
-    service = ApplyService(
-        conn,
-        applier,
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None,
-                                  attempts=1, interval=0.01),
-        sleep=waits.append,
-        spawn=lambda target: target(),
-    )
+    applier = _FakeApplier(wallpaper="C:/before.jpg")
+    service = _live_service(conn, control, applier)
 
     assert service.apply(wid, project) is False
 
-    assert applier.restored, "a failed swap must not leave a black desktop"
-    assert not waits, "the restore is not deferred when nothing is drawing"
+    assert applier.current.wallpaper == "C:/before.jpg"
+    # It was running before and WeApplier rolled it back: it stays.
+    assert control.quits == 0
 
 
-def test_back_to_back_swaps_keep_the_first_picture_and_drop_stale_restores(tmp_path):
-    # Clicking twice in a row: the first restore must not fire into the second
-    # blackout, and the second blackout must not snapshot the black picture as
-    # the thing to restore -- that would leave the desktop black for good.
-    from dailywallpaper.apply.we_applier import WeApplier
+def test_a_failed_cold_start_ends_the_engine_it_started(tmp_path):
+    conn, wid, project = _live_row(tmp_path, "444")
+    control = _FakeWe(current="")
+    state = {"up": False}
+    control.rendering_now = False
+    control.running = lambda: state["up"]
+    control.start = lambda: state.update(up=True) or True
+    control.open = lambda file, monitor=0: False
+    control.quit = lambda: state.update(up=False) or True
+    applier = _FakeApplier(wallpaper="C:/before.jpg")
+    service = _live_service(conn, control, applier)
 
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','444','scene','x')"
-    )
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','555','scene','x')"
-    )
-    conn.commit()
-    ids = [row[0] for row in conn.execute("select id from wallpapers order by id")]
-    wid, wid2 = ids[0], ids[1]
-    control = _FakeWe(current="D:/we/old/scene.pkg")
+    assert service.apply(wid, project) is False
 
-    def open_and_resolve(file, monitor=0):
-        control._current = _resolve_package(file)
-        return True
-
-    control.open = open_and_resolve
-    applier = _FakeApplier(wallpaper=str(tmp_path / "original.jpg"))
-    pending = []
-    service = ApplyService(
-        conn,
-        applier,
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None),
-        sleep=lambda s: None,
-        spawn=pending.append,
-    )
-
-    def project(name):
-        path = tmp_path / name / "project.json"
-        path.parent.mkdir()
-        path.write_bytes(b"x")
-        return path
-
-    assert service.apply(wid, project("a"), trigger="manual") is True
-    assert service.apply(wid2, project("b"), trigger="manual") is True
-
-    for job in pending:
-        job()
-
-    # Only the newest swap restores, and it restores the original picture --
-    # not the black one the second blackout snapshotted.
-    assert len(applier.restored) == 1
-    assert applier.restored[0].wallpaper.endswith("original.jpg")
-
-
-def test_a_pending_blackout_restore_cannot_overwrite_a_still_picture(tmp_path):
-    # live change, then a still one: the blackout's delayed restore would put
-    # the old desktop picture back on top of the still picture just set.
-    from dailywallpaper.apply.we_applier import WeApplier
-
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','666','scene','x')"
-    )
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('bing','777','image','x')"
-    )
-    conn.commit()
-    ids = [row[0] for row in conn.execute("select id from wallpapers order by id")]
-    live_id, still_id = ids[0], ids[1]
-    control = _FakeWe(current="D:/we/old/scene.pkg")
-
-    def open_and_resolve(file, monitor=0):
-        control._current = _resolve_package(file)
-        return True
-
-    control.open = open_and_resolve
-    applier = _FakeApplier(wallpaper=str(tmp_path / "original.jpg"))
-    pending = []
-    service = ApplyService(
-        conn,
-        applier,
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None),
-        sleep=lambda s: None,
-        spawn=pending.append,
-    )
-    live = tmp_path / "live" / "project.json"
-    live.parent.mkdir()
-    live.write_bytes(b"x")
-
-    assert service.apply(live_id, live, trigger="manual") is True
-    assert service.apply(still_id, tmp_path / "new.jpg", trigger="manual") is True
-
-    for job in pending:
-        job()
-
-    # The blackout's restore must have been retired by the still change.
-    assert applier.restored == []
+    assert applier.current.wallpaper == "C:/before.jpg"
+    assert state["up"] is False
 
 
 def _logged_wallpaper(conn, image_path, media_type="image"):
@@ -1166,47 +1087,6 @@ def test_a_failed_reopen_is_retried_at_most_once_a_minute(tmp_path):
     assert len(we.opened) == 1
 
 
-def test_a_failed_live_swap_takes_the_engine_off_the_desktop(tmp_path):
-    # The blackout picture is what the user is looking at when the swap fails.
-    # Restoring the still picture underneath is invisible while WE owns the
-    # screen, so the engine has to come off it.
-    from dailywallpaper.apply.we_applier import WeApplier
-
-    class PaintsNothing(_FakeWe):
-        def rendering(self):
-            return False
-
-        def running(self):
-            return True
-
-    project = tmp_path / "333" / "project.json"
-    project.parent.mkdir()
-    project.write_bytes(b"x")
-    conn = connect(tmp_path / "app.db")
-    migrate(conn)
-    conn.execute(
-        "insert into wallpapers(source,source_id,media_type,created_at)"
-        " values('we_workshop','333','video','x')"
-    )
-    conn.commit()
-    wid = conn.execute("select id from wallpapers").fetchone()[0]
-    control = PaintsNothing(current="D:/we/old/scene.pkg")
-    control.open = lambda file, monitor=0: False
-    service = ApplyService(
-        conn,
-        _FakeApplier(),
-        we=control,
-        dynamic_applier=WeApplier(control, sleep=lambda s: None,
-                                  attempts=1, interval=0.01),
-        sleep=lambda s: None,
-        spawn=lambda target: target(),
-    )
-
-    assert service.apply(wid, project) is False
-
-    assert control.quits == 1
-
-
 def test_the_guard_stops_reopening_a_wallpaper_we_never_paints(tmp_path):
     # One unloadable project used to be reopened every minute forever, which
     # kept the blackout picture on the desktop all day. Three attempts, then
@@ -1517,12 +1397,12 @@ def test_a_cold_start_paints_no_blackout(tmp_path):
         we=control,
         dynamic_applier=WeApplier(control, sleep=lambda s: None, attempts=1, interval=0.01),
         sleep=lambda s: None,
-        spawn=lambda target: target(),
     )
 
     assert service.apply(wid, project) is True
 
-    assert applier.applied == [], "no blackout picture may reach the desktop"
+    # No preview in this project: nothing is put under it, and nothing black.
+    assert applier.applied == []
     assert control.opened and Path(control.opened[0]).name == "project.json"
 
 

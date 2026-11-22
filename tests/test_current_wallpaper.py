@@ -26,6 +26,11 @@ class _We:
     def running(self):
         return self._running
 
+    def rendering(self):
+        # A fake engine that is up is drawing; "up but closed" no longer
+        # happens (a still picture ends the engine).
+        return self._running
+
 
 def _db(tmp_path):
     conn = connect(tmp_path / "app.db")
@@ -146,7 +151,7 @@ def _change(conn, wallpaper_id, previous_we_file):
     conn.commit()
 
 
-def test_a_static_apply_wins_over_the_we_config_it_closed(tmp_path):
+def test_a_static_apply_wins_over_the_we_config_it_left_behind(tmp_path):
     conn = _db(tmp_path)
     folder = tmp_path / "workshop" / "42"
     live_file = str(folder / "scene.pkg")
@@ -155,12 +160,12 @@ def test_a_static_apply_wins_over_the_we_config_it_closed(tmp_path):
         file_url=live_file, media_type="scene",
     )
     fresh = _wallpaper(conn, source="bing", source_id="b")
-    # The static apply closed WE; its config still names the live wallpaper.
+    # The static apply ended WE; its config still names the live wallpaper.
     _change(conn, fresh, live_file)
     service = ApplyService(
         conn,
         _Applier(str(tmp_path / "wallpapers" / f"{fresh}.apply.jpg")),
-        we=_We(live_file),
+        we=_We(live_file, running=False),
     )
 
     assert service.current_wallpaper_id() == fresh
@@ -255,3 +260,18 @@ def test_the_we_match_cache_refreshes_when_the_table_changes(tmp_path):
     _decision(conn, second)
 
     assert service._match_we(str(folder / "v.mp4")) == second
+
+
+def test_a_live_wallpaper_whose_engine_died_is_still_named_by_its_still(tmp_path):
+    """Its own still sits under it, so with WE gone the Windows picture still
+    names the live wallpaper -- not the one before it."""
+    conn = _db(tmp_path)
+    live = _wallpaper(conn, source="steam_workshop", source_id="77", media_type="scene",
+                      file_url=str(tmp_path / "77" / "project.json"))
+    service = ApplyService(
+        conn,
+        _Applier(str(tmp_path / "wallpapers" / f"{live}.apply.jpg")),
+        we=_We(str(tmp_path / "77" / "scene.pkg"), running=False),
+    )
+
+    assert service.current_wallpaper_id() == live

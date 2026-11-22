@@ -16,21 +16,12 @@ from dailywallpaper.apply.we_control import desktop_window_visible
 # A failed live-wallpaper reopen must not spawn WE every guard cycle.
 DYNAMIC_RETRY_SECONDS = 60.0
 # Reopening the same project that WE will not paint is how a single bad
-# wallpaper turned into an all-day black desktop: the guard retried forever and
-# the blackout picture stayed. After this many attempts in a row the guard
-# stops driving WE, takes it off the desktop so the still picture shows, and
-# waits DYNAMIC_GIVE_UP_SECONDS before trying again.
+# wallpaper turned into an all-day stuck desktop: the guard retried forever.
+# After this many attempts in a row the guard stops driving WE, ends it so the
+# still picture underneath shows, and waits DYNAMIC_GIVE_UP_SECONDS before
+# trying again.
 DYNAMIC_REOPEN_LIMIT = 3
 DYNAMIC_GIVE_UP_SECONDS = 30 * 60.0
-# How long the black desktop stays after a live swap before the old picture is
-# put back. WE is drawing over it by then, so this is only about not flashing
-# the still picture at the moment the new wallpaper appears.
-BLACKOUT_RESTORE_SECONDS = 2.0
-# Switching config.json is not the same as having pixels on screen: a live
-# project can take seconds to load, so the blackout waits for WE's desktop
-# window before it counts down. Restoring before that shows the still picture.
-BLACKOUT_RENDER_WAIT_SECONDS = 5.0
-BLACKOUT_POLL_SECONDS = 0.25
 from dailywallpaper.constants import (
     BANNED_MAX_RATING,
     IMAGE_SUFFIXES,
@@ -38,7 +29,7 @@ from dailywallpaper.constants import (
     SOUND_REASSERT_SECONDS,
 )
 from dailywallpaper.apply.windows_static import WallpaperState
-from dailywallpaper.db import now_iso, parse_ts, today_iso
+from dailywallpaper.db import now_iso, today_iso
 
 logger = logging.getLogger(__name__)
 
@@ -56,12 +47,6 @@ def _apply_error_hint(error: str) -> str:
         if needle in (error or ""):
             return hint
     return error or ""
-
-
-def _spawn_daemon(target):
-    thread = threading.Thread(target=target, daemon=True)
-    thread.start()
-    return thread
 
 
 # The tick thread changes the wallpaper while the guard thread re-checks it
@@ -105,14 +90,30 @@ def _still_copy(path) -> bool:
 
 
 class ApplyService:
-    """Switches the desktop to one wallpaper, releasing WE first if needed.
+    """Switches the desktop to one wallpaper.
+
+    Two rules hold the desktop together, and every path here keeps both:
+
+    * The Windows wallpaper always shows the current choice -- the picture
+      itself, or for a live wallpaper its own still (the project's preview).
+      Whatever uncovers the desktop -- WE starting, swapping projects,
+      crashing, being ended -- uncovers *this* wallpaper, never an older one.
+    * Wallpaper Engine runs exactly while the current choice is live. A still
+      picture ends it; a resident engine remembers an old wallpaper and puts
+      it back on a wake or the next command.
+
+    The old design broke both (a stale picture under every live wallpaper, a
+    resident engine under every still one), and each visible symptom got its
+    own patch: a black picture painted during swaps and restored by a timer
+    thread, the still handed to WE before every close, ... -- each of which
+    flashed something old in its own way.
 
     Every successful apply writes a change_log row holding the snapshot it
     replaced, which is what ``undo_last`` restores.
     """
 
     def __init__(self, conn, applier, we=None, clock=None, dynamic_applier=None,
-                 sleep=None, spawn=None, style="fill",
+                 sleep=None, style="fill",
                  min_resolution=None, we_rendering=None, monitor=0):
         self.conn = conn
         self.applier = applier
@@ -123,7 +124,6 @@ class ApplyService:
         self.monitor = int(monitor or 0)
         self.clock = clock
         self.sleep = sleep or time.sleep
-        self.spawn = spawn or _spawn_daemon
         self.style = style
         # The last line of defence: never put a screening thumbnail on the
         # desktop. None keeps tests (tiny fixture images) unaffected.
@@ -143,21 +143,12 @@ class ApplyService:
         self._dynamic_failures = 0
         self._dynamic_hold_until = 0.0
         self._sound_sent_at = 0.0
-        # A blackout's delayed restore must not fire into a newer swap's
-        # blackout -- clicking twice in a row did exactly that and flashed the
-        # still picture back. Each blackout takes a ticket; only the newest
-        # one's restore is allowed to run.
-        self._blackout_seq = 0
-        # The picture the desktop had before the first blackout in a burst.
-        # A second swap in a row snapshots the black picture otherwise, and
-        # then "restoring" leaves the desktop black for good.
-        self._blackout_state = None
         # (kind, current path, table stamp) -> wallpaper id, for the 2 s poll
         self._match_cache: dict[tuple, int | None] = {}
         # Decoding a 4K image costs ~0.1 s and never changes for one file;
         # the next pick is pre-warmed so a click stays instant.
         self._inspections: dict[tuple[str, float], bool] = {}
-        # Where the blackout picture lives next to the database.
+        # data/ (next to the database): live wallpapers' stills go in wallpapers/.
         self._db_path = self._database_path()
     def _default_we_rendering(self) -> bool:
         probe = getattr(self.we, "rendering", None)
@@ -323,67 +314,31 @@ class ApplyService:
     def current_wallpaper_id(self) -> int | None:
         """Resolve what is on the desktop right now back to a wallpapers row.
 
-        A rating must target the wallpaper the user can actually see. The
-        last decision is not enough: the user may switch wallpapers inside
-        Wallpaper Engine, and an apply can be followed by WE taking over.
+        A rating must target the wallpaper the user can actually see. Under
+        the two rules (see the class docstring) that is a two-way question:
+        while WE is drawing, the project it plays -- the user may have picked
+        another one inside WE; otherwise the Windows picture, which names the
+        current choice even for a live wallpaper (its still is
+        ``wallpapers/<id>.apply.jpg`` like any other).
 
-        WE's config records what we last fed the engine, not what is on the
-        desktop, so it tells the truth only while the engine is up *and*
-        holding a live wallpaper. It says nothing after the engine exits, and
-        a still copy is our own event record (older builds wrote it after the
-        desktop was already set), so it names the picture before the current
-        one. In both cases the desktop itself is the evidence.
+        WE's config is not consulted while it is not drawing: it outlives the
+        engine, and older builds left it naming a still or a live wallpaper
+        from weeks ago. Reading it then rated the wrong picture ("评分页面和桌面
+        不一样", "换一张之后评不了分"), which a reconciliation against the
+        latest change_log row and the last undo used to paper over.
         """
-        current = self._we_selection()
-        if current:
-            untouched = self._we_untouched_by_the_latest_apply(current)
-            if untouched is not None:
-                return untouched
-            return self._match_we(current)
+        if self.we is not None and self.we_rendering():
+            current = self._we_current()
+            if current and not _still_copy(current):
+                found = self._match_we(current)
+                if found is not None:
+                    return found
         try:
             static = getattr(self.applier, "current_wallpaper", lambda: "")()
         except Exception as exc:
             logger.warning(f"desktop wallpaper unavailable: {exc}")
             return None
         return self._match_static(static)
-
-    def _we_untouched_by_the_latest_apply(self, current: str) -> int | None:
-        """Resolve a desktop WE is not showing any more.
-
-        Closing WE before a static apply stops it rendering but leaves its
-        config naming the old live wallpaper. If that file is still what the
-        config says, the user has not picked anything inside WE since, so the
-        desktop shows the image we applied -- rating it as the old WE item is
-        exactly the "换一张之后评不了分" bug.
-        """
-        row = self.conn.execute(
-            "select wallpaper_id, previous_we_config_json, applied_at from"
-            " change_log where success=1 order by id desc limit 1"
-        ).fetchone()
-        if row is None:
-            return None
-        if self._undone_since(row):
-            # "撤销上一张" reopened the wallpaper that row replaced; the row is
-            # no longer what the desktop shows.
-            return None
-        try:
-            previous = json.loads(row["previous_we_config_json"] or "{}").get("file", "")
-        except ValueError:
-            return None
-        if not previous or _norm(previous) != _norm(current):
-            return None
-        return int(row["wallpaper_id"])
-
-    def _undone_since(self, row) -> bool:
-        undo = self.conn.execute(
-            "select value from state where key='last_undo_at'"
-        ).fetchone()
-        if undo is None:
-            return False
-        try:
-            return parse_ts(undo[0]) >= parse_ts(row["applied_at"])
-        except (ValueError, TypeError):
-            return False
 
     def _table_stamp(self) -> tuple[int, int]:
         """Cheap fingerprint of the wallpapers table for the match cache."""
@@ -507,59 +462,26 @@ class ApplyService:
         # cold start is a project nobody was looking at.
         state = self.applier.snapshot()
         we_before = self._we_selection()
-        # A WE apply switches the project itself. A static one sets the picture
-        # and then ends the engine on top of it; ending takes about a second,
-        # and in every replay (2026-11-22, desktop read back every ~0.1 s)
-        # what it uncovered was the new picture. Running is the test, not
-        # drawing: a resident engine that is not drawing still holds an old
-        # wallpaper it will put back on the next monitor wake.
-        quit_we = bool(
-            self.we and method == "static" and self._we_engine_running()
-        )
-        if method == "static":
-            # A blackout from an earlier live change may still be waiting to
-            # put the old desktop picture back; that restore would overwrite
-            # the picture this apply is about to set. Retire it first.
-            self._blackout_seq += 1
-
-        # Between two live wallpapers WE unloads one before the other is ready,
-        # so the desktop shows through for a moment. Painting the desktop black
-        # first makes that gap a black beat instead of a flash of the old still.
-        # Only between two live ones: a cold start has no engine to hide, and a
-        # blackout there is pure downside -- when the boot fails (a 32-bit
-        # engine that went unrecognised, a slow disk) the black picture is all
-        # the user sees, for a full minute.
-        # The engine is not closed first: ``openWallpaper`` on a drawing engine
-        # swaps the projects itself, and a closed-but-resident engine reopens by
-        # drawing whatever it last had -- the previous wallpaper.
-        blackout = None
-        if method == "we" and self._we_engine_running():
-            blackout = self._start_blackout()
-        ok = False
+        was_live = self._we_engine_running() if self.we is not None else False
         try:
             if method == "static":
                 result = chosen.apply(image_path, style=self.style)
             else:
+                # The live wallpaper's own still goes under it first. Whatever
+                # shows before WE draws -- a cold start's ten seconds, the
+                # instant WE swaps projects, a crash -- is then this wallpaper,
+                # not the picture from before it. It used to be the stale
+                # still, so the swap was hidden behind a black picture that a
+                # timer thread later swapped back for that stale still.
+                still = self._live_still(wallpaper_id, Path(image_path))
+                if still is not None:
+                    self.applier.apply(still, style=self.style)
                 result = chosen.apply(image_path)
-            ok = bool(result.ok)
         except Exception as exc:
-            # WE is only closed after a successful static apply, so there is
-            # nothing to reopen here -- doing it anyway re-asserted the old
-            # live wallpaper over a desktop that never lost it.
             logger.warning(f"apply {wallpaper_id} [{method}] raised: {exc}")
             self.last_error = _apply_error_hint(str(exc))
+            self._put_back(state, method, was_live)
             return False
-        finally:
-            self._finish_blackout(blackout, ok)
-        if ok and quit_we:
-            # The desktop shows the new picture now; end WE on top of it. A
-            # failure is not a failed change: the guard retries within ten
-            # seconds and the picture is already in place underneath.
-            if not self._we_quit():
-                logger.warning(
-                    f"apply {wallpaper_id}: Wallpaper Engine stayed over the"
-                    " new picture; the guard will retry"
-                )
         if not result.ok:
             # A failed apply used to be silent in the log, so "换一张 did
             # nothing" left no trace to debug from.
@@ -568,16 +490,19 @@ class ApplyService:
                 f"{time.monotonic() - started:.1f} s: {result.error}"
             )
             self.last_error = _apply_error_hint(getattr(result, "error", "")) or self.last_error
-            if method == "we" and self.we is not None and self._we_engine_running():
-                # The failed swap left the blackout picture on the desktop with
-                # an engine that has nothing to draw. Putting the still picture
-                # back underneath changes nothing while WE owns the screen, so
-                # take the engine off it -- otherwise the desktop stays black
-                # until the guard gives up minutes later.
-                self._we_quit()
-            # WE was never closed on this path (the close happens after a
-            # successful static apply), so there is nothing to put back.
+            self._put_back(state, method, was_live)
             return False
+        if method == "static" and was_live:
+            # The new picture is set; end WE on top of it (about a second, and
+            # in every replay of 2026-11-22 what it uncovered was the new
+            # picture). Running is the test, not drawing: a resident engine
+            # that is not drawing still holds an old wallpaper for the next
+            # wake. A failure is not a failed change -- the guard retries.
+            if not self._we_quit():
+                logger.warning(
+                    f"apply {wallpaper_id}: Wallpaper Engine stayed over the"
+                    " new picture; the guard will retry"
+                )
         if method == "we":
             # Every scene/video can carry sound; honour the tray switch.
             self._ensure_sound_policy(force=True)
@@ -616,109 +541,58 @@ class ApplyService:
         )
         return True
 
-    def _blackout_image(self) -> Path | None:
-        """A full-black picture used as the desktop during a live swap."""
-        cache = Path(self._db_path).parent / "cache"
-        target = cache / "blackout.png"
-        if target.is_file():
-            return target
-        try:
-            from PIL import Image
+    def _put_back(self, state, method: str, was_live: bool) -> None:
+        """Undo a failed apply's side effects on the desktop.
 
-            cache.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (64, 36), (0, 0, 0)).save(target)
-            return target
-        except Exception as exc:  # no Pillow, no black beat -- not fatal
-            logger.warning(f"blackout image unavailable: {exc}")
-            return None
-
-    def _start_blackout(self):
-        """Paint the desktop black and return what it looked like before."""
-        image = self._blackout_image()
-        if image is None:
-            return None
+        A failed static apply restores the picture itself (the applier does).
+        A failed live one has already put its still under the desktop: that
+        goes back to what was there. An engine this apply had to start is
+        ended -- it has nothing to draw -- while one that was running before
+        was rolled back to its old project by ``WeApplier`` and stays.
+        """
+        if method != "we":
+            return
         try:
-            probe = getattr(self.applier, "current_wallpaper", None)
-            current = probe() if probe is not None else ""
-        except Exception:
-            current = ""
-        state = self._blackout_state
-        # WindowsStaticApplier applies the ".apply.jpg" sibling, so that -- not
-        # the .png handed to it -- is what the desktop reports back. Comparing
-        # against the .png alone never matched, so a second live swap re-took
-        # the black picture as the thing to restore and left the desktop black.
-        applied = Path(image).with_suffix(".apply.jpg")
-        if state is None or _norm(current) not in {
-            _norm(image), _norm(applied)
-        }:
-            # Either the first blackout of a burst, or something else put a
-            # picture back -- take a fresh snapshot of what to restore.
-            try:
-                state = self.applier.snapshot()
-            except Exception as exc:
-                logger.warning(f"blackout failed: {exc}")
-                return None
-            self._blackout_state = state
-        try:
-            result = self.applier.apply(image, style=self.style)
+            self.applier.restore(state)
         except Exception as exc:
-            logger.warning(f"blackout failed: {exc}")
+            logger.warning(f"could not put the desktop picture back: {exc}")
+        if self.we is not None and not was_live:
+            self._we_quit()
+
+    def _live_still(self, wallpaper_id: int, project: Path) -> Path | None:
+        """A still of a live wallpaper, to sit under it on the desktop.
+
+        The project's own preview (``project.json`` names it; scenes, videos
+        and web wallpapers all carry one), copied as ``wallpapers/<id>.jpg`` so
+        the desktop path names the wallpaper the way a still picture's does --
+        ``current_wallpaper_id`` reads it the same way -- and nothing is ever
+        written into Steam's workshop folders. Best effort: without a preview
+        the previous picture simply stays underneath.
+        """
+        folder = Path(project).parent
+        names = []
+        try:
+            manifest = json.loads((folder / "project.json").read_text(encoding="utf-8"))
+            if isinstance(manifest, dict) and manifest.get("preview"):
+                names.append(str(manifest["preview"]))
+        except (OSError, ValueError):
+            pass
+        names += ["preview.jpg", "preview.png", "preview.gif", "preview.webp"]
+        source = next((folder / name for name in names if (folder / name).is_file()), None)
+        if source is None or not self._db_path:
             return None
-        if not getattr(result, "ok", False):
-            logger.warning(
-                "blackout: the desktop refused the black picture: "
-                f"{getattr(result, 'error', '')}"
-            )
+        target = Path(self._db_path).parent / "wallpapers" / f"{int(wallpaper_id)}.jpg"
+        try:
+            if not target.is_file() or target.stat().st_mtime < source.stat().st_mtime:
+                from PIL import Image
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with Image.open(source) as image:  # a GIF gives its first frame
+                    image.convert("RGB").save(target, "JPEG", quality=92)
+            return target
+        except Exception as exc:
+            logger.warning(f"no still for live wallpaper {wallpaper_id}: {exc}")
             return None
-        logger.info("blackout: desktop painted black")
-        self._blackout_seq += 1
-        return (state, self._blackout_seq)
-
-    def _finish_blackout(self, token, ok: bool) -> None:
-        """Put the desktop picture back once WE owns the screen again."""
-        if token is None:
-            return
-        state, seq = token
-        if not ok:
-            # Nothing is drawing over the desktop, so a delayed restore would
-            # leave the user looking at a black screen.
-            try:
-                self.applier.restore(state)
-            except Exception as exc:
-                logger.warning(f"blackout restore failed: {exc}")
-            else:
-                self._blackout_state = None
-            return
-
-        def restore():
-            # Wait for the new wallpaper to actually paint, not just for
-            # config.json to change; restoring earlier flashes the old still.
-            waited = 0.0
-            while waited < BLACKOUT_RENDER_WAIT_SECONDS:
-                try:
-                    if self.we_rendering():
-                        break
-                except Exception:
-                    break
-                self.sleep(BLACKOUT_POLL_SECONDS)
-                waited += BLACKOUT_POLL_SECONDS
-            else:
-                logger.info(
-                    "blackout: WE never painted; restoring the desktop anyway"
-                )
-            self.sleep(BLACKOUT_RESTORE_SECONDS)
-            if seq != self._blackout_seq:
-                # A newer change owns the desktop (and its own blackout); this
-                # restore would replace that black beat with the old picture.
-                return
-            try:
-                self.applier.restore(state)
-            except Exception as exc:
-                logger.warning(f"blackout restore failed: {exc}")
-            else:
-                self._blackout_state = None
-
-        self.spawn(restore)
 
     def _inspection_passes(self, image_path: Path) -> bool:
         """Refuse a static image that cannot look right on this screen.
@@ -896,7 +770,7 @@ class ApplyService:
             return False
         if self._dynamic_failures >= DYNAMIC_REOPEN_LIMIT:
             # WE accepted this project several times and never painted it.
-            # Reopening it again only keeps the blackout picture on screen, so
+            # Reopening it again changes nothing on screen, so
             # end the engine -- the still picture underneath becomes what the
             # user sees -- and stay away for a while.
             self._dynamic_hold_until = now + DYNAMIC_GIVE_UP_SECONDS
@@ -1112,40 +986,46 @@ class ApplyService:
             previous_we = json.loads(row["previous_we_config_json"] or "{}").get("file", "")
         except (ValueError, TypeError, AttributeError):
             previous_we = ""
+        if previous_we and not Path(previous_we).exists():
+            previous_we = ""  # evicted since: the still underneath is all there is
 
-        # Only a running engine gets the live wallpaper back. ``-control``
-        # against a stopped one boots the whole app from the UI thread, and
-        # rows written before 2026-11-21 name whatever WE's config held even
-        # when the engine was not running -- the picture is the right answer.
-        if previous_we and self.we is not None and self._we_engine_running():
-            prepared = self._we_prepared(Path(previous_we))
-            if prepared is None or not self._we_open(prepared):
-                return False
-            self._mark_undo()
-            return True
-
-        if not row["previous_wallpaper"] or not Path(row["previous_wallpaper"]).exists():
+        # The picture first, always: for a change away from a live wallpaper
+        # it is that wallpaper's still, for one away from a picture it is the
+        # picture. Then WE follows the same rule as everywhere else -- running
+        # exactly while the desktop is live.
+        previous_picture = row["previous_wallpaper"] or ""
+        if not previous_we and not (previous_picture and Path(previous_picture).exists()):
             return False
-
-        current = self.applier.snapshot()
-        # Put the user's own style/tile back when the row recorded them; an
-        # old row has '' and keeps whatever the app set.
-        self.applier.restore(
-            WallpaperState(
-                wallpaper=row["previous_wallpaper"],
-                style=row["previous_style"] or current.style,
-                tile=row["previous_tile"] or current.tile,
+        if previous_picture and Path(previous_picture).exists():
+            current = self.applier.snapshot()
+            # Put the user's own style/tile back when the row recorded them; an
+            # old row has '' and keeps whatever the app set.
+            self.applier.restore(
+                WallpaperState(
+                    wallpaper=previous_picture,
+                    style=row["previous_style"] or current.style,
+                    tile=row["previous_tile"] or current.tile,
+                )
             )
-        )
-        # Undo means "as it was": a slideshow/Spotlight user gets the mode
-        # back, which setting the picture above just switched off.
-        previous_mode = row["previous_background_type"]
-        background = getattr(self.applier, "background_type", None)
-        if previous_mode not in (None, 0) and background is not None:
-            background.set(int(previous_mode))
-        if self.we is not None and self._we_engine_running():
-            # Back to a still picture: end WE the way a static apply does,
-            # after the picture has been set.
+            # Undo means "as it was": a slideshow/Spotlight user gets the mode
+            # back, which setting the picture above just switched off.
+            previous_mode = row["previous_background_type"]
+            background = getattr(self.applier, "background_type", None)
+            if previous_mode not in (None, 0) and background is not None:
+                background.set(int(previous_mode))
+        if previous_we:
+            # Back to a live wallpaper. A stopped engine is started on it (the
+            # cold path: selection first, then a detached start -- nothing on
+            # this thread waits for it); a running one is switched.
+            prepared = self._we_prepared(Path(previous_we))
+            if prepared is None:
+                return False
+            if self._we_engine_running():
+                if not self._we_open(prepared):
+                    return False
+            elif not self._we_start(prepared):
+                return False
+        elif self.we is not None and self._we_engine_running():
             self._we_quit()
         self._mark_undo()
         return True

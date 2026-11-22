@@ -97,7 +97,7 @@ class WeApplier:
         if target is None:
             # WE reads this argument as ANSI, so a non-ASCII name arrives as
             # mojibake, gets stored that way and paints nothing. Refusing here
-            # is what keeps the blackout picture from becoming the wallpaper.
+            # is what keeps an empty desktop from becoming the wallpaper.
             return ApplyResult(
                 ok=False,
                 error=(
