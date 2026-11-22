@@ -918,11 +918,42 @@ class ApplyService:
             )
             return True
         self._last_dynamic_attempt = now
+        if not self._we_engine_running():
+            # A stopped engine is started, never commanded. ``-control``
+            # against it makes the command's own process the engine, and the
+            # 15 s timeout kills that process with our wallpaper on screen:
+            # 2026-11-22 at boot the desktop went new, old, new, old three
+            # times before this guard gave up and left yesterday's picture.
+            # Started on its own, WE loads its saved selection -- pointed at
+            # our project first -- and stays up.
+            started = self._we_start(prepared)
+            if started:
+                self._dynamic_failures += 1
+                logger.info(
+                    f"keep_visible: started Wallpaper Engine for {target_folder.name}"
+                )
+            return started
         opened = self._we_open(prepared)
         if opened:
             self._dynamic_failures += 1
             logger.info(f"keep_visible: reopened WE project {target_folder.name}")
         return opened
+
+    def _we_start(self, project: Path) -> bool:
+        """Point WE's saved selection at ``project`` and boot it detached."""
+        from dailywallpaper.apply.we_applier import entry_file
+
+        starter = getattr(self.we, "start", None)
+        if starter is None:
+            return False
+        repoint = getattr(self.we, "replace_selection", None)
+        try:
+            if repoint is not None:
+                repoint(entry_file(project), self.monitor)
+            return bool(starter())
+        except Exception as exc:
+            logger.warning(f"keep_visible: Wallpaper Engine not started: {exc}")
+            return False
 
     @_serialised
     def preflight(self, image_path) -> bool:

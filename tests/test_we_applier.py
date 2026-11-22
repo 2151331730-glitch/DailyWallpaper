@@ -285,3 +285,27 @@ def test_switching_never_stops_the_current_wallpaper_first(tmp_path):
 
     assert control.order == ["replace", "open"]
     assert control.closed == 0
+
+
+def test_a_cold_engine_loads_the_target_itself_and_gets_no_control_command(tmp_path):
+    """2026-11-22 at boot: `-control openWallpaper` sent to an engine that was
+    still coming up became the engine, and its own 15 s timeout killed it with
+    the new wallpaper on screen. The selection is pointed at the target before
+    the boot, so the engine shows it without being told."""
+    project = _project(tmp_path)
+
+    class _RestoresItsSelection(ColdStartControl):
+        def replace_selection(self, file, monitor=0):
+            self.current_value = str(file)
+            return True
+
+        def rendering(self):
+            return self.running_calls > self.boot_calls
+
+    control = _RestoresItsSelection(boot_calls=3, resolves=True)
+
+    result = _applier(control).apply(project)
+
+    assert result.ok is True
+    assert control.start_calls == 1
+    assert control.opened == []

@@ -46,9 +46,14 @@ class _FakeWe:
         self.replaced = []
         self.replaced_monitors = []
         self.sound_calls = []
+        self.started = 0
 
     def current(self):
         return self._current
+
+    def start(self):
+        self.started += 1
+        return True
 
     def rendering(self):
         return self.rendering_now
@@ -1107,8 +1112,11 @@ def test_keep_visible_does_not_reopen_a_project_the_engine_is_still_loading(tmp_
 
 
 def test_keep_visible_starts_an_engine_that_is_not_running(tmp_path):
-    # The config still names our project after WE exits, but nothing is on
-    # screen; that one has to be brought back.
+    """The config still names our project after WE exits, but nothing is on
+    screen; that one has to be brought back -- by starting the engine, not by
+    commanding it. ``-control`` against a stopped engine became the engine
+    and was killed by its own 15 s timeout: 2026-11-22 the desktop went new,
+    old, new, old three times at boot and ended on yesterday's picture."""
     conn = connect(tmp_path / "app.db")
     migrate(conn)
     scene = tmp_path / "ours" / "scene.pkg"
@@ -1117,13 +1125,17 @@ def test_keep_visible_starts_an_engine_that_is_not_running(tmp_path):
     wid = _logged_wallpaper(conn, scene, media_type="scene")
     conn.execute("update wallpapers set file_url=? where id=?", (str(scene), wid))
     conn.commit()
-    we = _FakeWe(current=str(scene))
+    other = tmp_path / "other" / "scene.pkg"
+    we = _FakeWe(current=str(other))  # whatever WE would restore on its own
     we.rendering_now = False
     we.running = lambda: False
     service = ApplyService(conn, _FakeApplier(), we=we)
 
     assert service.keep_visible() is True
-    assert len(we.opened) == 1
+    assert we.started == 1
+    assert we.opened == []
+    # Pointed at ours before the boot, so ours is what it loads.
+    assert we.replaced[-1].endswith("ours/scene.pkg")
 
 
 def test_a_failed_reopen_is_retried_at_most_once_a_minute(tmp_path):

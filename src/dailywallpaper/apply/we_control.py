@@ -336,6 +336,10 @@ class WeControl:
             logger.warning(f"wallpaper engine process probe failed: {exc}")
             return False
 
+    def rendering(self) -> bool:
+        """WE's desktop window is up: a live wallpaper is on screen."""
+        return desktop_window_visible()
+
     def start(self) -> bool:
         """Boot the engine detached, without a control command.
 

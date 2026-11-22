@@ -113,14 +113,27 @@ class WeApplier:
         # project -- on a cold start that must happen before the engine boots,
         # because it restores that record the moment it comes up.
         self._prepoint(target)
-        if not was_running and not self._boot_engine():
-            return ApplyResult(
-                ok=False,
-                error=(
-                    "wallpaper engine did not start within "
-                    f"{self.boot_seconds:.0f} s"
-                ),
-            )
+        if not was_running:
+            if not self._boot_engine():
+                return ApplyResult(
+                    ok=False,
+                    error=(
+                        "wallpaper engine did not start within "
+                        f"{self.boot_seconds:.0f} s"
+                    ),
+                )
+            # A cold start is not followed by ``-control``. The engine loads
+            # its saved selection as it comes up, and ``_prepoint`` has just
+            # made that the target. A control command sent while it is still
+            # booting does not reach it: the command's own process becomes the
+            # engine, and the 15 s timeout then kills it with the wallpaper on
+            # screen -- the new picture for a few seconds, the old one back,
+            # and the guard repeating that three times before giving up
+            # (2026-10-27, 11-10 and 11-22 at boot, where WE never runs since
+            # its own autostart is off).
+            if self._wait_until(lambda: self._showing(target), self.boot_seconds):
+                return ApplyResult(ok=True)
+            # Not on screen by now; the engine has settled, so ask it directly.
         opened = self.control.open(target)
         if not opened and not was_running:
             # A just-booted engine answers the process probe seconds before it
@@ -207,6 +220,24 @@ class WeApplier:
             except Exception as exc:  # a failed launch is just "still off"
                 logger.warning(f"wallpaper engine could not be started: {exc}")
         return self._wait_until(self._engine_running, self.boot_seconds)
+
+    def _showing(self, target: Path) -> bool:
+        """The engine is drawing, and drawing the target.
+
+        The selection alone proves nothing after ``_prepoint`` wrote it; only
+        WE's desktop window says a wallpaper is actually on screen. A control
+        that cannot tell (test fakes) answers no, which falls back to asking
+        the engine with ``-control``.
+        """
+        probe = getattr(self.control, "rendering", None)
+        if probe is None:
+            return False
+        try:
+            drawing = bool(probe())
+        except Exception:
+            return False
+        return drawing and same_project(self.control.current(), target)
+
     def _engine_running(self) -> bool:
         probe = getattr(self.control, "running", None)
         if probe is None:
