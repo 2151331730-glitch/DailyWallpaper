@@ -87,7 +87,7 @@ def test_applies_the_parked_wallpaper_before_anything_else(tmp_path, monkeypatch
 
     assert apply_parked(_cfg(data)) is True
 
-    assert fake.calls == [(42, str(image), "auto")]
+    assert fake.calls == [(42, str(image), "startup")]
     after = connect(data / "app.db")
     assert (
         after.execute("select 1 from state where key=?", (PREPARED_KEY,)).fetchone()

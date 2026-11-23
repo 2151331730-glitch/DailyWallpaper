@@ -551,8 +551,11 @@ def test_a_live_wallpaper_gets_its_own_still_underneath(tmp_path):
 
     assert service.apply(wid, project) is True
 
-    still = tmp_path / "wallpapers" / f"{wid}.jpg"
+    still = tmp_path / "wallpapers" / f"{wid}.live.jpg"
     assert applier.applied == [still] and still.is_file()
+    # Not <id>.jpg: that name is "the full-size picture" to the local pool and
+    # repeat_pick, which would then offer the preview as a wallpaper.
+    assert not (tmp_path / "wallpapers" / f"{wid}.jpg").exists()
     assert applier.restored == []  # it stays: nothing is "put back" later
     # Swapped on the drawing engine, never closed or ended first.
     assert control.closed == 0 and control.quits == 0

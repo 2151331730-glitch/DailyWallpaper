@@ -379,7 +379,7 @@ def test_startup_applies_the_prepared_wallpaper_before_daily_time(tmp_path):
     result = machine.tick(startup=True)
 
     assert result.action == "applied"
-    assert svc.calls == [(wid, "auto")]
+    assert svc.calls == [(wid, "startup")]
     assert conn.execute(
         "select 1 from state where key=?", (PREPARED_KEY,)
     ).fetchone() is None
@@ -568,7 +568,7 @@ def test_parked_live_wallpaper_survives_on_ac(tmp_path):
     _park_prepared(conn, tmp_path, wid, media_kind="scene")
 
     assert machine.tick(startup=True).action == "applied"
-    assert svc.calls == [(wid, "auto")]
+    assert svc.calls == [(wid, "startup")]
 
 
 def test_a_dry_run_does_not_touch_the_desktop(tmp_path):

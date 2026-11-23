@@ -386,9 +386,8 @@ class Worker:
         try:
             # A game or a fullscreen video owns the screen: no fetch, no
             # ffmpeg, no apply. The next tick does the work instead. A startup
-            # tick still runs so the pool gets built and today's pick is ready,
-            # though the swap itself defers inside ``ApplyService.apply`` and
-            # the parked wallpaper is kept for the next tick.
+            # tick still runs: at login the "fullscreen app" is the shell's own
+            # logon transition, so the parked wallpaper goes up right away.
             if not startup and _screen_is_busy():
                 self.last_action = "deferred"
                 # A click must not vanish because a game was up: remember it

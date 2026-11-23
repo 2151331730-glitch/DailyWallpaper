@@ -388,10 +388,11 @@ class ApplyService:
         if not current:
             return None
         path = Path(current)
-        # Static applies write <data_dir>/wallpapers/<wallpaper id>.apply.jpg.
+        # Static applies write <data_dir>/wallpapers/<wallpaper id>.apply.jpg,
+        # a live wallpaper's still <wallpaper id>.live.apply.jpg.
         name = path.name
         if path.parent.name == "wallpapers" and name.endswith(".apply.jpg"):
-            stem = name[: -len(".apply.jpg")]
+            stem = name[: -len(".apply.jpg")].removesuffix(".live")
             if stem.isdigit():
                 row = self.conn.execute(
                     "select 1 from wallpapers where id=?", (int(stem),)
@@ -444,8 +445,10 @@ class ApplyService:
         started = time.monotonic()
         # A game in exclusive or borderless fullscreen owns the display; the
         # apply re-broadcasts WM_SETTINGCHANGE to every window and can cost the
-        # player a frame -- or the whole session. Defer instead.
-        if foreground.user_is_busy():
+        # player a frame -- or the whole session. Defer instead. Not at login:
+        # nothing the user started can be fullscreen yet, and the shell reports
+        # its own logon transition as busy (every startup deferral in the log).
+        if trigger != "startup" and foreground.user_is_busy():
             self.last_deferred = True
             self.last_error = "全屏应用正在运行，稍后再换"
             logger.info(
@@ -563,11 +566,13 @@ class ApplyService:
         """A still of a live wallpaper, to sit under it on the desktop.
 
         The project's own preview (``project.json`` names it; scenes, videos
-        and web wallpapers all carry one), copied as ``wallpapers/<id>.jpg`` so
-        the desktop path names the wallpaper the way a still picture's does --
-        ``current_wallpaper_id`` reads it the same way -- and nothing is ever
-        written into Steam's workshop folders. Best effort: without a preview
-        the previous picture simply stays underneath.
+        and web wallpapers all carry one), copied as ``wallpapers/<id>.live.jpg``
+        so the desktop path still leads with the wallpaper's id
+        (``current_wallpaper_id`` reads it) and nothing is ever written into
+        Steam's workshop folders. Not ``<id>.jpg``: everywhere else that name
+        means "the full-size picture of this wallpaper", and the local pool and
+        ``repeat_pick`` would have offered the preview as one. Best effort:
+        without a preview the previous picture simply stays underneath.
         """
         folder = Path(project).parent
         names = []
@@ -581,7 +586,7 @@ class ApplyService:
         source = next((folder / name for name in names if (folder / name).is_file()), None)
         if source is None or not self._db_path:
             return None
-        target = Path(self._db_path).parent / "wallpapers" / f"{int(wallpaper_id)}.jpg"
+        target = Path(self._db_path).parent / "wallpapers" / f"{int(wallpaper_id)}.live.jpg"
         try:
             if not target.is_file() or target.stat().st_mtime < source.stat().st_mtime:
                 from PIL import Image

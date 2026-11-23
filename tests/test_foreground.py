@@ -152,3 +152,70 @@ def test_the_reason_names_the_probe_and_the_window(monkeypatch):
     )
     monkeypatch.setattr(foreground, "fullscreen_foreground", lambda: None)
     assert foreground.busy_reason() is None
+
+
+def test_the_login_tick_marks_its_apply_as_startup(tmp_path, monkeypatch):
+    """Every startup deferral in the log (10-29, 11-14, 11-15, 11-20, 11-21,
+    11-23) was the shell calling its own logon transition busy: the parked
+    wallpaper waited, yesterday's picture showed first -- "开机先闪上一张"."""
+    from dailywallpaper.db import connect, migrate
+    from dailywallpaper.state.machine import PREPARED_KEY, DailyStateMachine
+
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    conn.execute("insert into wallpapers(id,source,source_id,created_at) values(1,'t','1','x')")
+    image = tmp_path / "1.jpg"
+    image.write_bytes(b"x")
+    import json
+
+    conn.execute(
+        "insert into state(key,value) values(?,?)",
+        (PREPARED_KEY, json.dumps({"wallpaper_id": 1, "apply_path": str(image)})),
+    )
+    conn.commit()
+    seen = []
+
+    class _Service:
+        last_deferred = False
+
+        def apply(self, wallpaper_id, path, trigger="auto"):
+            seen.append(trigger)
+            return True
+
+    class _Clock:
+        def now(self):
+            from datetime import datetime
+
+            return datetime(2026, 11, 23, 9, 25)
+
+    monkeypatch.setattr(foreground, "user_is_busy", lambda: True)
+    cfg = type("C", (), {"app": type("A", (), {
+        "manual_change_counts_toward_daily_limit": True,
+        "daily_time": "08:30", "latest_change_time": "22:00"})()})()
+    machine = DailyStateMachine(conn, cfg, _Clock(), pipeline=None, apply_service=_Service())
+
+    assert machine.tick(startup=True).action == "applied"
+    assert seen == ["startup"]
+
+
+def test_apply_lets_a_startup_change_through_a_busy_shell(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    class _Applier:
+        def snapshot(self):
+            return SimpleNamespace(wallpaper="", style="", tile="", background_type=None)
+
+        def apply(self, image_path, style=None):
+            return SimpleNamespace(ok=True, error="")
+
+    from dailywallpaper.db import connect, migrate
+
+    conn = connect(tmp_path / "app.db")
+    migrate(conn)
+    conn.execute("insert into wallpapers(id,source,source_id,created_at) values(1,'t','1','x')")
+    conn.commit()
+    service = ApplyService(conn=conn, applier=_Applier())
+    monkeypatch.setattr(foreground, "user_is_busy", lambda: True)
+
+    assert service.apply(1, tmp_path / "a.jpg", "auto") is False
+    assert service.apply(1, tmp_path / "a.jpg", "startup") is True

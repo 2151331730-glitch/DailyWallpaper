@@ -270,7 +270,7 @@ def test_a_live_wallpaper_whose_engine_died_is_still_named_by_its_still(tmp_path
                       file_url=str(tmp_path / "77" / "project.json"))
     service = ApplyService(
         conn,
-        _Applier(str(tmp_path / "wallpapers" / f"{live}.apply.jpg")),
+        _Applier(str(tmp_path / "wallpapers" / f"{live}.live.apply.jpg")),
         we=_We(str(tmp_path / "77" / "scene.pkg"), running=False),
     )
 

@@ -232,12 +232,15 @@ class DailyStateMachine:
             may_use_parked = True
         # A dry run must never consume the parked file: it reports what it
         # would pick, and the real apply stays for the next real tick.
+        # "startup" lets the swap through the fullscreen check: at login the
+        # shell reports the logon transition itself as a fullscreen app, and
+        # deferring there kept yesterday's picture up for the first seconds
+        # of six boots in a row -- "开机先闪上一张".
+        trigger = "manual" if manual else ("startup" if startup else "auto")
         if not dry_run and may_use_parked:
             prepared = self._prepared_decision(now)
             if prepared is not None:
-                result = self._apply_prepared(
-                    prepared, now, "manual" if manual else "auto"
-                )
+                result = self._apply_prepared(prepared, now, trigger)
                 if result is not None:
                     return result
         if not manual:
@@ -275,7 +278,6 @@ class DailyStateMachine:
         if dry_run:
             return TickResult("dry_run", decision.reason, decision.wallpaper_id)
 
-        trigger = "manual" if manual else "auto"
         ok = self.apply_service.apply(
             decision.wallpaper_id,
             decision.apply_path or decision.image_path,
