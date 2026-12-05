@@ -210,7 +210,7 @@ Windows 本地 AI 自动壁纸应用。每天从 **Bing / Wallhaven / 本地 Wal
 
 ## 安装（Windows，推荐）
 
-1. 下载 [Mural-Setup-1.2.1.exe](https://github.com/2151331730-glitch/DailyWallpaper/releases/latest)（约 86 MB）
+1. 下载 [Mural-Setup-1.2.4.exe](https://github.com/2151331730-glitch/DailyWallpaper/releases/latest)（约 83 MB）
 2. 双击安装，**不需要管理员权限**，默认装到 `%LOCALAPPDATA%\Programs\Mural`
    - 安装时可选「将任务栏和搜索框改成深色」，适配深色壁纸（只改当前用户，可随时改回）
 3. 首次启动会要求填写视觉模型的 API key：默认 DeepSeek（platform.deepseek.com → API keys，
